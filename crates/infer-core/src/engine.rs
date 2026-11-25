@@ -27,6 +27,8 @@ pub struct Limits {
     pub pages: usize,
     pub page_size: usize,
     pub queue: usize,
+    pub active: usize,
+    pub work_tokens: usize,
     pub output: usize,
 }
 impl Default for Limits {
@@ -35,6 +37,8 @@ impl Default for Limits {
             pages: 128,
             page_size: 4,
             queue: 64,
+            active: 8,
+            work_tokens: 64,
             output: 16,
         }
     }
@@ -57,6 +61,8 @@ impl<B: Backend> Engine<B> {
     pub fn with_limits(backend: B, limits: Limits) -> Self {
         assert!(
             limits.output > 0
+                && limits.active > 0
+                && limits.work_tokens > 0
                 && backend.capabilities().max_inflight > 0
                 && backend.capabilities().paged_storage
         );
@@ -132,11 +138,14 @@ impl<B: Backend> Engine<B> {
         s.state = RequestState::Terminal(reason.clone());
         self.event(id, now, EventKind::Finished(reason));
     }
-    fn item(&self, id: Id) -> BatchItem {
+    fn item(&self, id: Id, limit: usize) -> BatchItem {
         let s = &self.sequences[&id];
         let start = s.progress.computed;
         let (phase, tokens) = if start < s.request.prompt.len() {
-            (Phase::Prefill, s.request.prompt[start..].to_vec())
+            (
+                Phase::Prefill,
+                s.request.prompt[start..start + limit.min(s.request.prompt.len() - start)].to_vec(),
+            )
         } else {
             (Phase::Decode, vec![s.pending.expect("decode input")])
         };
@@ -146,7 +155,7 @@ impl<B: Backend> Engine<B> {
             start,
             phase,
             tokens,
-            sample: true,
+            sample: start + tokens_len >= s.request.prompt.len(),
             generated: s.progress.generated,
             pages: s.pages[..(start + tokens_len).div_ceil(self.limits.page_size)].to_vec(),
         }
@@ -241,26 +250,51 @@ impl<B: Backend> Engine<B> {
         }
     }
     fn admit(&mut self) {
-        if self
+        let active = self
             .sequences
             .values()
-            .any(|s| s.state == RequestState::Active)
-        {
-            return;
-        }
-        if let Some(&id) = self.waiting.front() {
+            .filter(|s| s.state == RequestState::Active)
+            .count();
+        for _ in active..self.limits.active {
+            let Some(&id) = self.waiting.front() else {
+                break;
+            };
             let s = self.sequences.get_mut(&id).unwrap();
-            if let Some(pages) = self.kv.reserve(
+            let Some(pages) = self.kv.reserve(
                 s.request
                     .capacity()
                     .unwrap()
                     .div_ceil(self.limits.page_size),
-            ) {
-                self.waiting.pop_front();
-                s.pages = pages;
-                s.state = RequestState::Active;
+            ) else {
+                break;
+            };
+            self.waiting.pop_front();
+            s.pages = pages;
+            s.state = RequestState::Active;
+        }
+    }
+    fn select(&self) -> Vec<BatchItem> {
+        let mut remaining = self.limits.work_tokens;
+        let mut items = Vec::new();
+        for (&id, s) in &self.sequences {
+            if s.state != RequestState::Active || s.output.len() >= self.limits.output {
+                continue;
+            }
+            let i = self.item(id, remaining);
+            if !self.backend.capabilities().mixed
+                && items
+                    .first()
+                    .is_some_and(|head: &BatchItem| head.phase != i.phase)
+            {
+                continue;
+            }
+            remaining -= i.tokens.len();
+            items.push(i);
+            if remaining == 0 {
+                break;
             }
         }
+        items
     }
     pub fn step(&mut self, now: Tick) {
         let expired: Vec<_> = self
@@ -282,17 +316,14 @@ impl<B: Backend> Engine<B> {
             return;
         }
         self.admit();
-        let Some((&id, _)) = self
-            .sequences
-            .iter()
-            .find(|(_, s)| s.state == RequestState::Active && s.output.len() < self.limits.output)
-        else {
+        let items = self.select();
+        if items.is_empty() {
             return;
-        };
+        }
         let plan = BatchPlan {
             job: self.next_job,
             page_size: self.limits.page_size,
-            items: vec![self.item(id)],
+            items,
         };
         self.next_job += 1;
         self.lease(&plan, true);
