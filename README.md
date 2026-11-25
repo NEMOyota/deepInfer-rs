@@ -1,6 +1,6 @@
 # deepInfer-rs
 
-Rust 控制与资源管理原型。Engine 单线程拥有请求、批次和资源账本。后端通过 submit/poll 确认设备访问结束。CPU 上的确定性模拟器逐位置读写分页 token，并从完整历史生成校验用 token。所有时间单位为 logical ticks。
+Rust 控制与资源管理原型。Engine 单线程拥有请求、批次和资源账本。后端通过 submit/poll 确认设备访问结束。CPU 上的确定性模拟器逐位置读写分页 token，并从完整历史生成校验用 token。模拟报告以 logical ticks 计时。真实 Qwen2 后端和运行方法见下方 B10。
 
 ## 本地验收
 
@@ -29,7 +29,7 @@ done
 | B08 | 非负成本系数保证预测单调，溢出退回固定预算，昂贵请求最小推进 | cargo test cost_target |
 | B09 | 记录总量和事件独立有界，调用者取走终态释放容量 | cargo test --workspace |
 
-输出容量按请求独立限制，每次最多预订一个采样位置。多请求可动态进入活跃集合。前缀键包含完整 token 前缀和执行命名空间。复用位置计入 computed 与 reused，scheduled 仅计提交工作。模型成本 profile 标识硬件、模型、精度、布局和版本；示例系数为合成值。当前设备后端只支持分页存储的契约，未验证直接分页 attention、真实模型 logits、GPU 性能。
+输出容量按请求独立限制，每次最多预订一个采样位置。多请求可动态进入活跃集合。前缀键包含完整 token 前缀和执行命名空间。复用位置计入 computed 与 reused，scheduled 仅计提交工作。模型成本 profile 标识硬件、模型、精度、布局和版本；示例系数为合成值。该阶段的模拟后端声明分页存储能力；真实后端的能力由 B10 单独报告。
 
 ## 参考与后续
 
@@ -42,7 +42,7 @@ done
 | https://github.com/NEMOyota/mini-vllm-rs-reference | f489d4294e7f8667cf2d53f9866a2c1886a45f30 |
 | https://github.com/NEMOyota/Strata | 9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e |
 
-B10 计划固定权重与输入、独立生成 logits 参考，再接入 CPU 单请求、真实批处理和 KV。Qwen2.5-0.5B 属于 dense 模型。B11 在真实后端上测量同步基线和异步重叠，B12 根据瓶颈选择设备优化。
+B10 接入 Candle Qwen2 和 FlashInfer 分页 attention。Qwen2.5-0.5B 属于 dense 模型。B11 在真实后端上测量同步基线和异步重叠，B12 根据瓶颈选择设备优化。
 
 
 ## H01 混合执行
@@ -63,3 +63,57 @@ python3 scripts/check_scenarios.py
 ```
 
 GPU 与 hybrid 需要显式传入 `--simulate`。预取消融使用 `--prefetch-depth 0`。报告另含 operations.tsv，可按 job、op、slot/generation 对照派发与完成。summary.json 记录逻辑传输字节、CPU/GPU 任务、缓存命中、暂存峰值、预算与请求结果。模拟权重、路由与 token 校验函数均为合成数据；真实 pinned memory、DMA、线程池、kernel、weighted merge 与 MoE 数值计算留待设备后端接入。本阶段验证使用 CPU 运行，真实 GPU 测试未执行。
+
+## B10 · Qwen2、Candle 与 FlashInfer
+
+`infer-cli model` 使用同一个 Engine、调度器、前缀索引和页面 lease。真实后端从 Hugging Face 格式的 `config.json` 和单个 `model.safetensors` 加载 dense Qwen2，接受 token ID，逐请求输出贪心生成结果。默认在 CPU 以 FP32 执行。每项的 TTFT 和吞吐尚待真实设备基准测量。
+
+```sh
+cargo run -p infer-cli -- model --weights crates/infer-candle/tests/fixtures/tiny \
+  --prompt 1,7,11,19,17,2 --prompt 1,7,11,19,5 --max-new-tokens 3 --chunk 2
+cargo test -p infer-candle --test oracle
+```
+
+一个 BatchPlan 的 token 被打包后一起执行 embedding、Q/K/V 投影和 MLP。RoPE 使用每个请求的绝对位置。各层持有独立的 NHD 键和值缓冲区，写入前验证 slot、generation、有效长度及同一批次的读写冲突。只对需要采样的行投影到词表。设备同步后才返回整体完成，栅栏状态未知时保留 lease。
+
+| 实现 | 数据类型 | Attention 读取 KV 的方式 |
+|---|---|---|
+| Candle CPU | FP32 | 按块表取页，按请求拼接有效 K/V，执行带因果 mask 的 GQA |
+| Candle CUDA | FP16 | 与 CPU 相同的分页存储与拼接逻辑，使用 CUDA 张量算子 |
+| Candle CUDA + FlashInfer | FP16，head_dim=64 | 直接传入 Candle 的设备缓冲区、真实块表和每个请求的末页长度，单个批次使用 causal FA2 kernel 覆盖 prefill 与 decode |
+
+FlashInfer 接口使用 v0.2.5 的 C++ 模板，固定 tile 大小，每个 batch 的设备索引表在各层复用。它采用完整上下文和标准 RoPE。Qwen2.5-0.5B 的 head_dim 为 64。当前模型入口支持单卡 dense Qwen2、贪心采样和预分词输入。H01 的专家路由继续使用模拟入口。
+
+### CUDA 构建与验证
+
+在 Linux 上安装与 GPU 驱动匹配的 CUDA Toolkit（包含 nvcc、cuBLAS、cuRAND、NVRTC）。CUDA_HOME 指向 toolkit 根目录，nvcc 需在 PATH 中。以下以 RTX 3080 的 SM86 为例：
+
+```sh
+export CUDA_COMPUTE_CAP=86
+cargo build -p infer-cli --features cuda
+cargo run -p infer-cli --features cuda -- model --device cuda --weights "$QWEN_DIR" --prompt 1,7,11,19,17,2
+
+git clone --branch v0.2.5 --depth 1 --recurse-submodules --shallow-submodules \
+  https://github.com/flashinfer-ai/flashinfer.git ../flashinfer-0.2.5
+export FLASHINFER_ROOT="$(cd ../flashinfer-0.2.5 && pwd)"
+cargo run -p infer-cli --features flashinfer -- model --device cuda --attention flashinfer \
+  --weights "$QWEN_DIR" --prompt 1,7,11,19,17,2 --max-new-tokens 3
+cargo test -p infer-candle --features cuda --test oracle cuda_logits -- --ignored
+cargo test -p infer-candle --features flashinfer --test oracle flashinfer_logits -- --ignored
+```
+
+### 独立数值参考
+
+仓库内的 tiny checkpoint 由固定随机种子的 Transformers 4.51.3 生成，包含完整 Qwen2 层、权重与独立 logits。测试覆盖不同到达时间、混合 prefill/decode、全词表 logits、EOS、取消、页面复用及完整页前缀命中。公开模型采用固定 revision。下列命令下载并生成它的参考，生成器使用 PyTorch CPU FP32 与 eager attention，每步重新计算完整上下文：
+
+```sh
+export QWEN_DIR=/path/to/qwen2.5-0.5b
+hf download Qwen/Qwen2.5-0.5B --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
+  --include config.json model.safetensors --local-dir "$QWEN_DIR"
+python scripts/qwen_oracle.py "$QWEN_DIR"
+cargo test -p infer-candle --test oracle public_checkpoint -- --ignored
+```
+
+依赖版本由 Cargo.lock 固定。Candle 为 0.11.1（MIT 或 Apache-2.0），FlashInfer 源码依赖为 592b110a78725e034daf3a3c978053e7dae92e5c（Apache-2.0）。原生适配器调用该版本的头文件，参考权重与运行时依赖分别由各自项目提供。
+
+本次本地验收使用 Rust 1.98.0。tiny Qwen2 的 CPU FP32 全词表 logits 对照中，最大绝对误差为 3.3e-7。CUDA 13.1 工具链完成 SM86 的 Candle 和 FlashInfer 编译、链接；链接使用 CUDA driver stub。当前机器没有 NVIDIA GPU，CUDA/FlashInfer 的设备数值和性能测试待实机运行。官方 0.5B 权重的 Hugging Face CDN 下载受当前网络策略限制，本次 CPU 数值结论对应仓库内的 tiny 权重。

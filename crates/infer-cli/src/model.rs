@@ -34,8 +34,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             "--attention" => {
                 attention = match value.as_str() {
                     "candle" => Attention::Candle,
-
-                    _ => return Err("choose candle".into()),
+                    "flashinfer" => Attention::FlashInfer,
+                    _ => return Err("choose candle or flashinfer".into()),
                 }
             }
             "--prompt" => prompts.push(

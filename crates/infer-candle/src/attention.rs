@@ -3,6 +3,40 @@ use infer_core::{BatchItem, BatchPlan};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attention {
     Candle,
+    FlashInfer,
+}
+pub(super) enum AttentionPlan<'a> {
+    Candle(&'a BatchPlan),
+    #[cfg(feature = "flashinfer")]
+    Flash(crate::flash::FlashPlan),
+}
+impl Attention {
+    pub(super) fn prepare<'a>(
+        self,
+        plan: &'a BatchPlan,
+        config: &crate::model::Config,
+        dev: &Device,
+    ) -> Result<AttentionPlan<'a>> {
+        match self {
+            Self::Candle => Ok(AttentionPlan::Candle(plan)),
+            Self::FlashInfer => {
+                #[cfg(feature = "flashinfer")]
+                {
+                    Ok(AttentionPlan::Flash(crate::flash::FlashPlan::new(
+                        plan,
+                        config.num_attention_heads,
+                        config.num_key_value_heads,
+                        dev,
+                    )?))
+                }
+                #[cfg(not(feature = "flashinfer"))]
+                {
+                    let _ = (config, dev);
+                    candle_core::bail!("rebuild with the flashinfer feature")
+                }
+            }
+        }
+    }
 }
 pub(crate) struct Cache {
     pub k: Tensor,
@@ -36,7 +70,14 @@ impl Cache {
         }
         Ok(())
     }
-    pub(super) fn attend(&self, plan: &BatchPlan, q: &Tensor) -> Result<Tensor> {
+    pub(super) fn attend(&self, prepared: &AttentionPlan<'_>, q: &Tensor) -> Result<Tensor> {
+        match prepared {
+            AttentionPlan::Candle(plan) => self.gather_attention(plan, q),
+            #[cfg(feature = "flashinfer")]
+            AttentionPlan::Flash(f) => f.run(self, q),
+        }
+    }
+    fn gather_attention(&self, plan: &BatchPlan, q: &Tensor) -> Result<Tensor> {
         let mut outputs = Vec::new();
         let mut offset = 0;
         for item in &plan.items {

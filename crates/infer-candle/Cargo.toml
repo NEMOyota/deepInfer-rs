@@ -5,6 +5,7 @@ version.workspace = true
 
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
+flashinfer = ["cuda"]
 
 [dependencies]
 candle-core = "=0.11.1"
@@ -12,3 +13,4 @@ candle-nn = "=0.11.1"
 infer-core = { path = "../infer-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+half = "2"

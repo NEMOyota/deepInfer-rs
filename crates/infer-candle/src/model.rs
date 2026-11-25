@@ -82,6 +82,7 @@ pub struct Model {
     layers: Vec<Layer>,
     cos: Tensor,
     sin: Tensor,
+    attention: Attention,
 }
 impl Model {
     pub fn load(
@@ -89,7 +90,7 @@ impl Model {
         vb: VarBuilder<'_>,
         pages: usize,
         page_size: usize,
-        _attention: Attention,
+        attention: Attention,
     ) -> Result<Self> {
         config.validate()?;
         let d = config.dim();
@@ -146,6 +147,7 @@ impl Model {
             layers,
             cos,
             sin,
+            attention,
         })
     }
     pub fn forward(&self, plan: &BatchPlan) -> Result<Option<Tensor>> {
@@ -164,6 +166,7 @@ impl Model {
         let cos = self.cos.index_select(&pos, 0)?;
         let sin = self.sin.index_select(&pos, 0)?;
         let cfg = &self.config;
+        let attention = self.attention.prepare(plan, cfg, &self.device)?;
         let d = cfg.dim();
         let rope = |x: Tensor, heads| -> Result<Tensor> {
             let x = x
@@ -187,7 +190,7 @@ impl Model {
             layer.cache.append(plan, &k, &v)?;
             let context = layer
                 .cache
-                .attend(plan, &q)?
+                .attend(&attention, &q)?
                 .reshape((n, cfg.hidden_size))?;
             x = (x + context.apply(&layer.o)?)?;
             let hidden = x.apply(&layer.post)?;

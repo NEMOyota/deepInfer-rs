@@ -1,5 +1,7 @@
 //! Synchronous Qwen2 executor for the single-owner inference engine.
 mod attention;
+#[cfg(feature = "flashinfer")]
+mod flash;
 mod model;
 pub use attention::Attention;
 use candle_core::{DType, Device, Result, Tensor};
@@ -15,6 +17,7 @@ pub struct CandleBackend {
     model: Model,
     page_size: usize,
     slots: Vec<(u64, usize)>,
+    attention: Attention,
     pending: Option<Completion>,
     sync_pending: bool,
     logits: Option<Tensor>,
@@ -39,6 +42,28 @@ impl CandleBackend {
         {
             candle_core::bail!("invalid KV capacity")
         }
+        if attention == Attention::FlashInfer
+            && (!device.is_cuda() || !cfg!(feature = "flashinfer") || config.dim() != 64)
+        {
+            candle_core::bail!("FlashInfer requires CUDA, the flashinfer feature and head_dim=64")
+        }
+        #[cfg(feature = "flashinfer")]
+        if attention == Attention::FlashInfer {
+            let (major, minor) = device
+                .as_cuda_device()?
+                .cuda_stream()
+                .context()
+                .compute_capability()
+                .map_err(candle_core::Error::wrap)?;
+            let built_for = env!("INFER_FLASH_MIN_SM")
+                .parse::<i32>()
+                .map_err(candle_core::Error::wrap)?;
+            if 10 * major + minor < built_for {
+                candle_core::bail!(
+                    "FlashInfer was compiled for SM{built_for}, device is SM{major}{minor}"
+                )
+            }
+        }
         let dtype = if device.is_cuda() {
             DType::F16
         } else {
@@ -54,6 +79,7 @@ impl CandleBackend {
             model,
             page_size,
             slots: vec![(0, 0); pages],
+            attention,
             pending: None,
             sync_pending: false,
             logits: None,
@@ -153,7 +179,7 @@ impl Backend for CandleBackend {
         Capabilities {
             mixed: true,
             paged_storage: true,
-            direct_paged_attention: false,
+            direct_paged_attention: self.attention == Attention::FlashInfer,
             max_inflight: 1,
         }
     }

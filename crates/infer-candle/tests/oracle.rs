@@ -135,6 +135,18 @@ fn cuda_logits() {
         0.005,
     )
 }
+#[cfg(feature = "flashinfer")]
+#[test]
+#[ignore = "requires an SM80+ NVIDIA GPU and a head_dim=64 Qwen2 checkpoint"]
+fn flashinfer_logits() {
+    check(
+        std::env::var_os("QWEN_DIR").map_or_else(fixture, PathBuf::from),
+        Device::new_cuda(0).unwrap(),
+        Attention::FlashInfer,
+        0.08,
+    )
+}
+
 #[test]
 fn single_prefill_eos_and_cancelled_slot_reuse() {
     let dir = fixture();
