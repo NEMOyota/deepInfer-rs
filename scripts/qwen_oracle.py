@@ -15,9 +15,9 @@ args = parser.parse_args()
 torch.set_num_threads(2)
 torch.manual_seed(42)
 if args.tiny:
-    config = Qwen2Config(vocab_size=96, hidden_size=64, intermediate_size=96,
-                         num_hidden_layers=2, num_attention_heads=4,
-                         num_key_value_heads=2, max_position_embeddings=64,
+    config = Qwen2Config(vocab_size=96, hidden_size=128, intermediate_size=96,
+                         num_hidden_layers=2, num_attention_heads=2,
+                         num_key_value_heads=1, max_position_embeddings=64,
                          rms_norm_eps=1e-6, rope_theta=1000000.,
                          tie_word_embeddings=True, eos_token_id=95)
     model = Qwen2ForCausalLM(config).eval()

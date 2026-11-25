@@ -1,0 +1,217 @@
+//! Qwen2 dense forward. Linear layers operate on packed token rows from the entire plan.
+use crate::attention::{Attention, Cache};
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::{
+    Embedding, Linear, RmsNorm, VarBuilder, embedding, linear, linear_no_bias, rms_norm,
+};
+use infer_core::BatchPlan;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct Config {
+    pub model_type: String,
+    pub hidden_act: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub use_sliding_window: bool,
+    pub rope_scaling: Option<serde_json::Value>,
+    pub head_dim: Option<usize>,
+    pub eos_token_id: Option<u32>,
+}
+impl Config {
+    pub fn dim(&self) -> usize {
+        self.hidden_size / self.num_attention_heads
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.model_type != "qwen2"
+            || self.hidden_act != "silu"
+            || self.use_sliding_window
+            || self.rope_scaling.is_some()
+        {
+            candle_core::bail!(
+                "requires dense Qwen2 with SiLU, standard RoPE and full causal attention"
+            )
+        }
+        if self.num_key_value_heads == 0
+            || self.num_attention_heads == 0
+            || self.hidden_size == 0
+            || self.num_hidden_layers == 0
+            || self.intermediate_size == 0
+            || self.vocab_size == 0
+            || self.max_position_embeddings == 0
+            || !self
+                .num_attention_heads
+                .is_multiple_of(self.num_key_value_heads)
+            || !self.hidden_size.is_multiple_of(self.num_attention_heads)
+            || !self.dim().is_multiple_of(2)
+            || self.head_dim.is_some_and(|d| d != self.dim())
+        {
+            candle_core::bail!("invalid or unsupported Qwen2 dimensions")
+        }
+        Ok(())
+    }
+}
+struct Layer {
+    input: RmsNorm,
+    post: RmsNorm,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    o: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    cache: Cache,
+}
+pub struct Model {
+    pub config: Config,
+    pub device: Device,
+    embed: Embedding,
+    norm: RmsNorm,
+    head: Linear,
+    layers: Vec<Layer>,
+    cos: Tensor,
+    sin: Tensor,
+}
+impl Model {
+    pub fn load(
+        config: Config,
+        vb: VarBuilder<'_>,
+        pages: usize,
+        page_size: usize,
+        _attention: Attention,
+    ) -> Result<Self> {
+        config.validate()?;
+        let d = config.dim();
+        let h = config.hidden_size;
+        let kv = config.num_key_value_heads * d;
+        let device = vb.device().clone();
+        let dtype = vb.dtype();
+        let base = vb.pp("model");
+        let embed = embedding(config.vocab_size, h, base.pp("embed_tokens"))?;
+        let norm = rms_norm(h, config.rms_norm_eps, base.pp("norm"))?;
+        let head = if config.tie_word_embeddings {
+            Linear::new(embed.embeddings().clone(), None)
+        } else {
+            linear_no_bias(h, config.vocab_size, vb.pp("lm_head"))?
+        };
+        let rows = pages
+            .checked_mul(page_size)
+            .ok_or_else(|| candle_core::Error::Msg("cache size overflow".into()))?;
+        let max_pos = config.max_position_embeddings.min(rows);
+        let mut angles = Vec::with_capacity(max_pos * (d / 2));
+        for pos in 0..max_pos {
+            for i in 0..d / 2 {
+                angles.push((pos as f64 / config.rope_theta.powf((2 * i) as f64 / d as f64)) as f32)
+            }
+        }
+        let angles = Tensor::from_vec(angles, (max_pos, d / 2), &device)?;
+        let cos = angles.cos()?.to_dtype(dtype)?;
+        let sin = angles.sin()?.to_dtype(dtype)?;
+        let mut layers = Vec::new();
+        for n in 0..config.num_hidden_layers {
+            let layer = base.pp("layers").pp(n);
+            let attn = layer.pp("self_attn");
+            let mlp = layer.pp("mlp");
+            let ff = config.intermediate_size;
+            layers.push(Layer {
+                input: rms_norm(h, config.rms_norm_eps, layer.pp("input_layernorm"))?,
+                post: rms_norm(h, config.rms_norm_eps, layer.pp("post_attention_layernorm"))?,
+                q: linear(h, h, attn.pp("q_proj"))?,
+                k: linear(h, kv, attn.pp("k_proj"))?,
+                v: linear(h, kv, attn.pp("v_proj"))?,
+                o: linear_no_bias(h, h, attn.pp("o_proj"))?,
+                gate: linear_no_bias(h, ff, mlp.pp("gate_proj"))?,
+                up: linear_no_bias(h, ff, mlp.pp("up_proj"))?,
+                down: linear_no_bias(ff, h, mlp.pp("down_proj"))?,
+                cache: Cache::new(rows, config.num_key_value_heads, d, dtype, &device)?,
+            });
+        }
+        Ok(Self {
+            config,
+            device,
+            embed,
+            norm,
+            head,
+            layers,
+            cos,
+            sin,
+        })
+    }
+    pub fn forward(&self, plan: &BatchPlan) -> Result<Option<Tensor>> {
+        let ids: Vec<_> = plan
+            .items
+            .iter()
+            .flat_map(|i| i.tokens.iter().copied())
+            .collect();
+        let positions: Vec<_> = plan
+            .items
+            .iter()
+            .flat_map(|i| (i.start..i.start + i.tokens.len()).map(|p| p as u32))
+            .collect();
+        let n = ids.len();
+        let pos = Tensor::from_vec(positions, n, &self.device)?;
+        let cos = self.cos.index_select(&pos, 0)?;
+        let sin = self.sin.index_select(&pos, 0)?;
+        let cfg = &self.config;
+        let d = cfg.dim();
+        let rope = |x: Tensor, heads| -> Result<Tensor> {
+            let x = x
+                .reshape((n, heads, d))?
+                .transpose(0, 1)?
+                .unsqueeze(0)?
+                .contiguous()?;
+            candle_nn::rotary_emb::rope(&x, &cos, &sin)?
+                .squeeze(0)?
+                .transpose(0, 1)?
+                .contiguous()
+        };
+        let mut x = Tensor::from_vec(ids, n, &self.device)?.apply(&self.embed)?;
+        for layer in &self.layers {
+            let hidden = x.apply(&layer.input)?;
+            let q = rope(hidden.apply(&layer.q)?, cfg.num_attention_heads)?;
+            let k = rope(hidden.apply(&layer.k)?, cfg.num_key_value_heads)?;
+            let v = hidden
+                .apply(&layer.v)?
+                .reshape((n, cfg.num_key_value_heads, d))?;
+            layer.cache.append(plan, &k, &v)?;
+            let context = layer
+                .cache
+                .attend(plan, &q)?
+                .reshape((n, cfg.hidden_size))?;
+            x = (x + context.apply(&layer.o)?)?;
+            let hidden = x.apply(&layer.post)?;
+            let gate = candle_nn::ops::silu(&hidden.apply(&layer.gate)?)?;
+            x = (x + (gate * hidden.apply(&layer.up)?)?.apply(&layer.down)?)?;
+        }
+        let mut offset = 0;
+        let mut ends = Vec::new();
+        for item in &plan.items {
+            offset += item.tokens.len();
+            if item.sample {
+                ends.push((offset - 1) as u32)
+            }
+        }
+        if ends.is_empty() {
+            return Ok(None);
+        }
+        let n = ends.len();
+        let idx = Tensor::from_vec(ends, n, &self.device)?;
+        Ok(Some(
+            x.index_select(&idx, 0)?
+                .apply(&self.norm)?
+                .apply(&self.head)?
+                .to_dtype(DType::F32)?,
+        ))
+    }
+}

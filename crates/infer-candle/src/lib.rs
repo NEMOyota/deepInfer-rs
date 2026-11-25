@@ -1,0 +1,192 @@
+//! Synchronous Qwen2 executor for the single-owner inference engine.
+mod attention;
+mod model;
+pub use attention::Attention;
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::VarBuilder;
+use infer_core::*;
+use model::{Config, Model};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub struct CandleBackend {
+    model: Model,
+    page_size: usize,
+    slots: Vec<(u64, usize)>,
+    pending: Option<Completion>,
+    sync_pending: bool,
+    logits: Option<Tensor>,
+}
+impl CandleBackend {
+    /// Supports a single Hugging Face model.safetensors file, including tied embeddings.
+    pub fn load(
+        dir: &Path,
+        device: Device,
+        attention: Attention,
+        pages: usize,
+        page_size: usize,
+    ) -> Result<Self> {
+        let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
+            .map_err(candle_core::Error::wrap)?;
+        config.validate()?;
+        if pages == 0
+            || page_size == 0
+            || pages
+                .checked_mul(page_size)
+                .is_none_or(|n| n > i32::MAX as usize)
+        {
+            candle_core::bail!("invalid KV capacity")
+        }
+        let dtype = if device.is_cuda() {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        let vb = VarBuilder::from_buffered_safetensors(
+            std::fs::read(dir.join("model.safetensors"))?,
+            dtype,
+            &device,
+        )?;
+        let model = Model::load(config, vb, pages, page_size, attention)?;
+        Ok(Self {
+            model,
+            page_size,
+            slots: vec![(0, 0); pages],
+            pending: None,
+            sync_pending: false,
+            logits: None,
+        })
+    }
+    pub fn fence_error(&self) -> Option<&str> {
+        if self.sync_pending {
+            self.pending
+                .as_ref()?
+                .result
+                .as_ref()
+                .err()
+                .map(String::as_str)
+        } else {
+            None
+        }
+    }
+    pub fn eos(&self) -> Option<Token> {
+        self.model.config.eos_token_id
+    }
+    /// Rows correspond to sampling items, in plan order. Replaced on the next accepted job.
+    pub fn last_logits(&self) -> Option<&Tensor> {
+        self.logits.as_ref()
+    }
+    fn writes(&self, p: &BatchPlan) -> Result<BTreeMap<usize, (u64, usize)>> {
+        if self.pending.is_some() || p.page_size != self.page_size || p.items.is_empty() {
+            candle_core::bail!("busy backend, empty batch or incompatible page size")
+        }
+        let mut writes = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        let mut reads = BTreeSet::new();
+        for i in &p.items {
+            let end = i
+                .start
+                .checked_add(i.tokens.len())
+                .ok_or_else(|| candle_core::Error::Msg("position overflow".into()))?;
+            if !ids.insert(i.id)
+                || i.tokens.is_empty()
+                || end > self.model.config.max_position_embeddings
+                || i.tokens
+                    .iter()
+                    .any(|t| *t as usize >= self.model.config.vocab_size)
+                || i.pages.len() != end.div_ceil(p.page_size)
+            {
+                candle_core::bail!(
+                    "invalid request, position, token or block table for {}",
+                    i.id
+                )
+            }
+            let mut distinct = BTreeSet::new();
+            for (n, h) in i.pages.iter().enumerate() {
+                let Some(&(old, valid)) = self.slots.get(h.slot) else {
+                    candle_core::bail!("page outside physical pool")
+                };
+                if h.generation == 0 || h.generation < old || !distinct.insert(h.slot) {
+                    candle_core::bail!("stale or aliased page")
+                }
+                let start = n * p.page_size;
+                let prefix = i.start.saturating_sub(start).min(p.page_size);
+                let stop = (end - start).min(p.page_size);
+                let valid = if old == h.generation { valid } else { 0 };
+                if valid != prefix {
+                    candle_core::bail!("KV frontier mismatch in slot {}", h.slot)
+                }
+                if prefix == stop {
+                    if writes.contains_key(&h.slot) {
+                        candle_core::bail!("read/write page conflict")
+                    }
+                    reads.insert(h.slot);
+                } else if reads.contains(&h.slot)
+                    || writes.insert(h.slot, (h.generation, stop)).is_some()
+                {
+                    candle_core::bail!("multiple users of writable page")
+                }
+            }
+        }
+        Ok(writes)
+    }
+    fn execute(&mut self, p: &BatchPlan) -> Result<Vec<ItemCompletion>> {
+        self.logits = self.model.forward(p)?;
+        let sampled = match &self.logits {
+            Some(rows) => rows.argmax(1)?.to_vec1::<u32>()?,
+            None => vec![],
+        };
+        let mut tokens = sampled.into_iter();
+        Ok(p.items
+            .iter()
+            .map(|i| ItemCompletion {
+                id: i.id,
+                token: if i.sample { tokens.next() } else { None },
+            })
+            .collect())
+    }
+}
+impl Backend for CandleBackend {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mixed: true,
+            paged_storage: true,
+            direct_paged_attention: false,
+            max_inflight: 1,
+        }
+    }
+    fn submit(&mut self, p: &BatchPlan, _: Tick) -> SubmitOutcome {
+        let writes = match self.writes(p) {
+            Ok(w) => w,
+            Err(e) => return SubmitOutcome::Rejected(e.to_string()),
+        };
+        self.logits = None;
+        let mut result = self.execute(p).map_err(|e| e.to_string());
+        // A failed forward may already have issued writes. Fail closed until a fence succeeds.
+        let outcome = match self.model.device.synchronize() {
+            Ok(()) => SubmitOutcome::Accepted,
+            Err(error) => {
+                self.sync_pending = true;
+                let prior = result.err().map(|e| format!("{e}; ")).unwrap_or_default();
+                result = Err(format!("{prior}device synchronization failed: {error}"));
+                SubmitOutcome::Unknown
+            }
+        };
+        for (slot, (generation, end)) in writes {
+            self.slots[slot] = (generation, if result.is_ok() { end } else { 0 });
+        }
+        self.pending = Some(Completion { job: p.job, result });
+        outcome
+    }
+    fn poll(&mut self, _: Tick) -> Vec<Completion> {
+        if self.sync_pending {
+            if self.model.device.synchronize().is_err() {
+                return vec![];
+            }
+            self.sync_pending = false
+        }
+        self.pending.take().into_iter().collect()
+    }
+}
