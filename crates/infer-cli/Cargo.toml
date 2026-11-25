@@ -1,0 +1,8 @@
+[package]
+name = "infer-cli"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+infer-core = { path = "../infer-core" }
+infer-testkit = { path = "../infer-testkit" }
