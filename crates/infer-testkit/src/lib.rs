@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 pub struct Simulator {
     pub scripts: BTreeMap<Id, Vec<Token>>,
     pub latency: Tick,
+    pub separate_phases: bool,
     pending: Vec<(Tick, Completion)>,
 }
 impl Backend for Simulator {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            mixed: true,
+            mixed: !self.separate_phases,
             paged_storage: true,
             direct_paged_attention: false,
             max_inflight: 1,

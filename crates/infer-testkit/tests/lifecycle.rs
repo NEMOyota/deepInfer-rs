@@ -56,3 +56,29 @@ fn fifo_admission_and_bounded_work() {
     }
     assert_eq!(e.sequence(3).unwrap().progress.generated, 2);
 }
+#[test]
+fn old_request_rotates_and_separate_phases_finish() {
+    let mut sim = Simulator::default();
+    sim.separate_phases = true;
+    let mut e = Engine::with_limits(
+        sim,
+        Limits {
+            work_tokens: 1,
+            chunk: 1,
+            ..Limits::default()
+        },
+    );
+    let mut long = req(1, 2);
+    long.prompt = vec![1; 10];
+    e.enqueue(long, 0).unwrap();
+    e.step(0);
+    e.enqueue(req(2, 2), 1).unwrap();
+    for t in 1..8 {
+        e.step(t)
+    }
+    assert_eq!(e.sequence(2).unwrap().progress.generated, 2);
+    for t in 8..20 {
+        e.step(t)
+    }
+    assert_eq!(e.sequence(1).unwrap().progress.computed, 11);
+}

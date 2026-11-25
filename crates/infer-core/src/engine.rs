@@ -20,6 +20,7 @@ pub struct Sequence {
     pub progress: Progress,
     pub output: VecDeque<Token>,
     pending: Option<Token>,
+    last_service: Id,
     pages: Vec<PageHandle>,
 }
 #[derive(Clone, Debug)]
@@ -29,6 +30,7 @@ pub struct Limits {
     pub queue: usize,
     pub active: usize,
     pub work_tokens: usize,
+    pub chunk: usize,
     pub output: usize,
 }
 impl Default for Limits {
@@ -39,6 +41,7 @@ impl Default for Limits {
             queue: 64,
             active: 8,
             work_tokens: 64,
+            chunk: 16,
             output: 16,
         }
     }
@@ -63,6 +66,7 @@ impl<B: Backend> Engine<B> {
             limits.output > 0
                 && limits.active > 0
                 && limits.work_tokens > 0
+                && limits.chunk > 0
                 && backend.capabilities().max_inflight > 0
                 && backend.capabilities().paged_storage
         );
@@ -114,6 +118,7 @@ impl<B: Backend> Engine<B> {
                 progress: Progress::default(),
                 output: VecDeque::new(),
                 pending: None,
+                last_service: 0,
             },
         );
         self.event(id, now, EventKind::Received);
@@ -271,16 +276,24 @@ impl<B: Backend> Engine<B> {
             self.waiting.pop_front();
             s.pages = pages;
             s.state = RequestState::Active;
+            s.last_service = self.next_job.saturating_sub(1);
         }
     }
     fn select(&self) -> Vec<BatchItem> {
         let mut remaining = self.limits.work_tokens;
         let mut items = Vec::new();
-        for (&id, s) in &self.sequences {
+        let mut candidates: Vec<_> = self
+            .sequences
+            .values()
+            .filter(|s| s.state == RequestState::Active)
+            .collect();
+        candidates.sort_by_key(|s| (s.last_service, s.request.id));
+        for s in candidates {
+            let id = s.request.id;
             if s.state != RequestState::Active || s.output.len() >= self.limits.output {
                 continue;
             }
-            let i = self.item(id, remaining);
+            let i = self.item(id, remaining.min(self.limits.chunk));
             if !self.backend.capabilities().mixed
                 && items
                     .first()
@@ -336,7 +349,9 @@ impl<B: Backend> Engine<B> {
             }
             SubmitOutcome::Accepted | SubmitOutcome::Unknown => {
                 for i in &plan.items {
-                    self.sequences.get_mut(&i.id).unwrap().progress.scheduled += i.tokens.len();
+                    let s = self.sequences.get_mut(&i.id).unwrap();
+                    s.progress.scheduled += i.tokens.len();
+                    s.last_service = plan.job;
                     self.event(i.id, now, EventKind::Submitted(plan.job, i.tokens.len()))
                 }
                 self.flight = Some(plan)
