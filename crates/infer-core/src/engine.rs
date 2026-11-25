@@ -20,8 +20,30 @@ pub struct Sequence {
     pub progress: Progress,
     pub output: VecDeque<Token>,
     pending: Option<Token>,
+    pages: Vec<PageHandle>,
+}
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub pages: usize,
+    pub page_size: usize,
+    pub queue: usize,
+    pub output: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            pages: 128,
+            page_size: 4,
+            queue: 64,
+            output: 16,
+        }
+    }
 }
 pub struct Engine<B> {
+    kv: KvManager,
+    limits: Limits,
+    closed: bool,
+    waiting: VecDeque<Id>,
     backend: B,
     sequences: BTreeMap<Id, Sequence>,
     flight: Option<BatchPlan>,
@@ -30,7 +52,19 @@ pub struct Engine<B> {
 }
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B) -> Self {
+        Self::with_limits(backend, Limits::default())
+    }
+    pub fn with_limits(backend: B, limits: Limits) -> Self {
+        assert!(
+            limits.output > 0
+                && backend.capabilities().max_inflight > 0
+                && backend.capabilities().paged_storage
+        );
         Self {
+            kv: KvManager::new(limits.pages, limits.page_size),
+            limits,
+            closed: false,
+            waiting: VecDeque::new(),
             backend,
             sequences: BTreeMap::new(),
             flight: None,
@@ -48,7 +82,18 @@ impl<B: Backend> Engine<B> {
         self.events.push_back(Event { id, tick, kind });
     }
     pub fn enqueue(&mut self, request: Request, now: Tick) -> Result<(), String> {
-        request.capacity()?;
+        let capacity = request.capacity()?;
+        if self.closed {
+            return Err("engine closed".into());
+        }
+        if request.max_new_tokens > 0
+            && capacity.div_ceil(self.limits.page_size) > self.limits.pages
+        {
+            return Err("request exceeds KV capacity".into());
+        }
+        if self.waiting.len() >= self.limits.queue {
+            return Err("queue full".into());
+        }
         let id = request.id;
         if self.sequences.contains_key(&id) {
             return Err("duplicate request".into());
@@ -58,7 +103,8 @@ impl<B: Backend> Engine<B> {
             id,
             Sequence {
                 request,
-                state: RequestState::Active,
+                state: RequestState::Waiting,
+                pages: Vec::new(),
                 progress: Progress::default(),
                 output: VecDeque::new(),
                 pending: None,
@@ -67,6 +113,8 @@ impl<B: Backend> Engine<B> {
         self.event(id, now, EventKind::Received);
         if zero {
             self.finish(id, FinishReason::Length, now)
+        } else {
+            self.waiting.push_back(id)
         }
         Ok(())
     }
@@ -77,6 +125,10 @@ impl<B: Backend> Engine<B> {
         if matches!(s.state, RequestState::Terminal(_)) {
             return;
         }
+        for h in s.pages.drain(..) {
+            assert!(self.kv.release(h, Reference::Owner))
+        }
+        self.waiting.retain(|i| *i != id);
         s.state = RequestState::Terminal(reason.clone());
         self.event(id, now, EventKind::Finished(reason));
     }
@@ -88,6 +140,7 @@ impl<B: Backend> Engine<B> {
         } else {
             (Phase::Decode, vec![s.pending.expect("decode input")])
         };
+        let tokens_len = tokens.len();
         BatchItem {
             id,
             start,
@@ -95,7 +148,7 @@ impl<B: Backend> Engine<B> {
             tokens,
             sample: true,
             generated: s.progress.generated,
-            pages: Vec::new(),
+            pages: s.pages[..(start + tokens_len).div_ceil(self.limits.page_size)].to_vec(),
         }
     }
     fn complete(&mut self, c: Completion, now: Tick) {
@@ -103,6 +156,7 @@ impl<B: Backend> Engine<B> {
             return;
         }
         let plan = self.flight.take().unwrap();
+        self.lease(&plan, false);
         let result = c.result.map_err(FinishReason::Failed).and_then(|items| {
             let mut tokens = BTreeMap::new();
             for item in items {
@@ -152,28 +206,103 @@ impl<B: Backend> Engine<B> {
             }
         }
     }
+    pub fn kv(&self) -> &KvManager {
+        &self.kv
+    }
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+    pub fn inflight(&self) -> bool {
+        self.flight.is_some()
+    }
+    pub fn cancel(&mut self, id: Id, now: Tick) {
+        self.finish(id, FinishReason::Cancelled, now)
+    }
+    pub fn close(&mut self, now: Tick) {
+        self.closed = true;
+        for id in self.sequences.keys().copied().collect::<Vec<_>>() {
+            self.finish(id, FinishReason::Closed, now)
+        }
+    }
+    pub fn drain_output(&mut self, id: Id) -> Vec<Token> {
+        self.sequences
+            .get_mut(&id)
+            .map(|s| s.output.drain(..).collect())
+            .unwrap_or_default()
+    }
+    fn lease(&mut self, p: &BatchPlan, acquire: bool) {
+        for h in p.items.iter().flat_map(|i| &i.pages) {
+            let ok = if acquire {
+                self.kv.retain(*h, Reference::Lease)
+            } else {
+                self.kv.release(*h, Reference::Lease)
+            };
+            assert!(ok)
+        }
+    }
+    fn admit(&mut self) {
+        if self
+            .sequences
+            .values()
+            .any(|s| s.state == RequestState::Active)
+        {
+            return;
+        }
+        if let Some(&id) = self.waiting.front() {
+            let s = self.sequences.get_mut(&id).unwrap();
+            if let Some(pages) = self.kv.reserve(
+                s.request
+                    .capacity()
+                    .unwrap()
+                    .div_ceil(self.limits.page_size),
+            ) {
+                self.waiting.pop_front();
+                s.pages = pages;
+                s.state = RequestState::Active;
+            }
+        }
+    }
     pub fn step(&mut self, now: Tick) {
+        let expired: Vec<_> = self
+            .sequences
+            .values()
+            .filter(|s| {
+                !matches!(s.state, RequestState::Terminal(_))
+                    && s.request.deadline.is_some_and(|d| d <= now)
+            })
+            .map(|s| s.request.id)
+            .collect();
+        for id in expired {
+            self.finish(id, FinishReason::Timeout, now)
+        }
         for c in self.backend.poll(now) {
             self.complete(c, now)
         }
         if self.flight.is_some() {
             return;
         }
+        self.admit();
         let Some((&id, _)) = self
             .sequences
             .iter()
-            .find(|(_, s)| s.state == RequestState::Active)
+            .find(|(_, s)| s.state == RequestState::Active && s.output.len() < self.limits.output)
         else {
             return;
         };
         let plan = BatchPlan {
             job: self.next_job,
-            page_size: 1,
+            page_size: self.limits.page_size,
             items: vec![self.item(id)],
         };
         self.next_job += 1;
+        self.lease(&plan, true);
         match self.backend.submit(&plan, now) {
-            SubmitOutcome::Rejected(e) => self.finish(id, FinishReason::Rejected(e), now),
+            SubmitOutcome::Rejected(e) => {
+                self.lease(&plan, false);
+                for i in &plan.items {
+                    self.finish(i.id, FinishReason::Rejected(e.clone()), now)
+                }
+            }
             SubmitOutcome::Accepted | SubmitOutcome::Unknown => {
                 for i in &plan.items {
                     self.sequences.get_mut(&i.id).unwrap().progress.scheduled += i.tokens.len();
