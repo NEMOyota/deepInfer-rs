@@ -38,6 +38,8 @@ pub struct Limits {
     pub work_tokens: usize,
     pub chunk: usize,
     pub prefix_pages: usize,
+    pub events: usize,
+    pub records: usize,
     pub namespace: String,
     pub cost: Option<CostModel>,
     pub output: usize,
@@ -52,13 +54,30 @@ impl Default for Limits {
             work_tokens: 64,
             chunk: 16,
             prefix_pages: 0,
+            events: 1024,
+            records: 256,
             namespace: "sim-v1".into(),
             cost: None,
             output: 16,
         }
     }
 }
+#[derive(Default, Debug)]
+pub struct Metrics {
+    pub events_dropped: u64,
+    pub received: u64,
+    pub rejected: u64,
+    pub finished: u64,
+    pub output: u64,
+    pub work: u64,
+    pub jobs: u64,
+    pub observed_ticks: u64,
+    pub predicted_ticks: u64,
+    pub prediction_abs_error: u64,
+    pub over_target: u64,
+}
 pub struct Engine<B> {
+    pub metrics: Metrics,
     kv: KvManager,
     cache: crate::prefix::PrefixCache,
     limits: Limits,
@@ -89,6 +108,7 @@ impl<B: Backend> Engine<B> {
             kv: KvManager::new(limits.pages, limits.page_size),
             limits,
             closed: false,
+            metrics: Metrics::default(),
             waiting: VecDeque::new(),
             backend,
             sequences: BTreeMap::new(),
@@ -105,9 +125,60 @@ impl<B: Backend> Engine<B> {
         self.events.drain(..).collect()
     }
     fn event(&mut self, id: Id, tick: Tick, kind: EventKind) {
+        match &kind {
+            EventKind::Received => self.metrics.received += 1,
+            EventKind::Output(_) => self.metrics.output += 1,
+            EventKind::Submitted(_, n) => self.metrics.work += *n as u64,
+            EventKind::Finished(_) => self.metrics.finished += 1,
+            EventKind::Timing {
+                predicted,
+                observed,
+                over_target,
+                ..
+            } => {
+                self.metrics.jobs += 1;
+                self.metrics.observed_ticks += observed;
+                if let Some(p) = predicted {
+                    self.metrics.predicted_ticks += p;
+                    self.metrics.prediction_abs_error += p.abs_diff(*observed)
+                }
+                self.metrics.over_target += u64::from(*over_target)
+            }
+        }
+        if self.events.len() == self.limits.events {
+            self.events.pop_front();
+            self.metrics.events_dropped += 1;
+            if self.limits.events == 0 {
+                return;
+            }
+        }
         self.events.push_back(Event { id, tick, kind });
     }
     pub fn enqueue(&mut self, request: Request, now: Tick) -> Result<(), String> {
+        let result = self.accept(request, now);
+        if result.is_err() {
+            self.metrics.rejected += 1
+        }
+        result
+    }
+    pub fn take_terminal(&mut self, id: Id) -> Option<Sequence> {
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|p| p.items.iter().any(|i| i.id == id))
+        {
+            return None;
+        }
+        if matches!(self.sequence(id)?.state, RequestState::Terminal(_)) {
+            self.sequences.remove(&id)
+        } else {
+            None
+        }
+    }
+    fn accept(&mut self, request: Request, now: Tick) -> Result<(), String> {
+        if self.sequences.len() >= self.limits.records {
+            return Err("request records full".into());
+        }
         let capacity = request.capacity()?;
         if self.closed {
             return Err("engine closed".into());

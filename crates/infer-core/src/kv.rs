@@ -104,7 +104,7 @@ mod tests {
         let mut seed = 17u32;
         for _ in 0..500 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            if seed % 3 == 0 && !owned.is_empty() {
+            if seed.is_multiple_of(3) && !owned.is_empty() {
                 let old = owned.pop().unwrap();
                 assert!(kv.release(old, Reference::Owner));
                 assert!(!kv.retain(old, Reference::Owner))

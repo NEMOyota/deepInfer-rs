@@ -1,22 +1,199 @@
 use infer_core::*;
-use infer_testkit::Simulator;
+use infer_testkit::{Fault, Simulator};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
 fn main() {
-    let mut e = Engine::new(Simulator::default());
-    e.enqueue(
-        Request {
-            id: 1,
-            prompt: vec![2, 3],
-            max_new_tokens: 3,
-            eos: None,
-            deadline: None,
-        },
-        0,
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1)
+    }
+}
+fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let scenario = args.next().unwrap_or_else(|| "mixed".into());
+    let mut out = None;
+    while let Some(k) = args.next() {
+        match k.as_str() {
+            "--out" => out = Some(PathBuf::from(args.next().ok_or("missing output path")?)),
+            _ => return Err(format!("unknown option {k}")),
+        }
+    }
+    let mut sim = Simulator::default();
+    let mut limits = Limits {
+        output: 1,
+        chunk: 3,
+        work_tokens: 5,
+        cost: Some(CostModel {
+            profile: "cpu/simulator/token/paged/v1".into(),
+            launch: 1,
+            token: 1,
+            attention: 1,
+            target: 12,
+        }),
+        ..Limits::default()
+    };
+    let arrivals: &[(Tick, Id, usize, usize)] = match scenario.as_str() {
+        "mixed" => &[(0, 1, 13, 5), (1, 2, 2, 4), (3, 3, 7, 2), (5, 4, 1, 0)],
+        "overload" => {
+            limits.pages = 4;
+            limits.queue = 2;
+            &[
+                (0, 1, 9, 3),
+                (0, 2, 7, 2),
+                (0, 3, 1, 2),
+                (1, 4, 40, 1),
+                (2, 5, 4, 2),
+            ]
+        }
+        "prefix" => {
+            limits.prefix_pages = 8;
+            &[(0, 1, 8, 3), (80, 2, 8, 3)]
+        }
+        "faults" => {
+            sim.faults.extend([
+                (1, Fault::Reject),
+                (2, Fault::Unknown),
+                (3, Fault::PartialWrite),
+                (4, Fault::Duplicate),
+            ]);
+            &[
+                (0, 1, 1, 1),
+                (10, 2, 1, 1),
+                (20, 3, 1, 1),
+                (30, 4, 1, 1),
+                (40, 5, 1, 8),
+                (50, 6, 1, 8),
+                (60, 7, 1, 8),
+            ]
+        }
+        _ => return Err("choose mixed, overload, faults or prefix".into()),
+    };
+    simulate(
+        scenario.as_str(),
+        arrivals,
+        Engine::with_limits(sim, limits),
+        out,
     )
-    .unwrap();
-    for t in 0..10 {
-        e.step(t)
+}
+#[derive(Default)]
+struct Row {
+    arrived: Tick,
+    status: String,
+    times: Vec<Tick>,
+    tokens: Vec<Token>,
+    reused: usize,
+}
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c => out.push(c),
+        }
     }
-    for ev in e.drain_events() {
-        println!("{ev:?}")
+    out.push('"');
+    out
+}
+fn simulate<B: Backend>(
+    name: &str,
+    arrivals: &[(Tick, Id, usize, usize)],
+    mut e: Engine<B>,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    let mut rows = BTreeMap::<Id, Row>::new();
+    let mut trace = String::from("tick\tid\tevent\n");
+    for t in 0..10_000 {
+        for &(at, id, n, count) in arrivals.iter().filter(|a| a.0 == t) {
+            let row = rows.entry(id).or_default();
+            row.arrived = at;
+            let request = Request {
+                id,
+                prompt: (0..n).map(|x| x as Token + 17).collect(),
+                max_new_tokens: count,
+                eos: None,
+                deadline: (name == "faults" && id == 6).then_some(51),
+            };
+            if let Err(err) = e.enqueue(request, t) {
+                row.status = format!("Rejected({err})");
+                writeln!(trace, "{t}\t{id}\t{}", row.status).unwrap()
+            }
+        }
+        if name == "faults" {
+            if t == 41 {
+                e.cancel(5, t)
+            }
+            if t == 61 {
+                e.close(t)
+            }
+        }
+        e.step(t);
+        for v in e.drain_events() {
+            writeln!(trace, "{}\t{}\t{:?}", v.tick, v.id, v.kind).unwrap();
+            let row = rows.get_mut(&v.id).unwrap();
+            match v.kind {
+                EventKind::Output(_) => row.times.push(t),
+                EventKind::Finished(reason) => row.status = format!("{reason:?}"),
+                _ => (),
+            }
+        }
+        for (&id, r) in &mut rows {
+            if id != 1 || t % 7 == 0 || !r.status.is_empty() {
+                r.tokens.extend(e.drain_output(id))
+            }
+            if let Some(s) = e.take_terminal(id) {
+                r.reused = s.progress.reused;
+                r.tokens.extend(s.output);
+            }
+        }
+        if rows.len() == arrivals.len()
+            && rows.values().all(|r| !r.status.is_empty())
+            && !e.inflight()
+        {
+            break;
+        }
     }
+    if rows.values().any(|r| r.status.is_empty()) || e.inflight() {
+        return Err("scenario did not drain".into());
+    }
+    e.clear_prefix();
+    if e.kv().free() != e.kv().capacity() {
+        return Err("KV leak".into());
+    }
+    let requests=rows.iter().map(|(id,r)|{
+ let ttft=r.times.first().map_or_else(||"null".into(),|t|(t-r.arrived).to_string());
+ let itl:Vec<_>=r.times.windows(2).map(|ts|ts[1]-ts[0]).collect();
+ format!("{{\"id\":{id},\"status\":{},\"output\":{:?},\"ttft\":{ttft},\"itl\":{itl:?},\"reused_tokens\":{}}}",quote(&r.status),r.tokens,r.reused)
+ }).collect::<Vec<_>>().join(",\n");
+    let m = &e.metrics;
+    let json = format!(
+        "{{\"scenario\":{},\"unit\":\"logical ticks\",\"requests\":[{}],\"work_tokens\":{},\"output_tokens\":{},\"jobs_completed\":{},\"observed_ticks\":{},\"predicted_ticks\":{},\"absolute_error_ticks\":{},\"over_target\":{},\"peak_pages\":{},\"final_used_pages\":{},\"final_leases\":{},\"events_dropped\":{}}}",
+        quote(name),
+        requests,
+        m.work,
+        m.output,
+        m.jobs,
+        m.observed_ticks,
+        m.predicted_ticks,
+        m.prediction_abs_error,
+        m.over_target,
+        e.kv().peak,
+        e.kv().capacity() - e.kv().free(),
+        e.kv().leases(),
+        m.events_dropped
+    );
+    if let Some(dir) = out {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (file, data) in [
+            ("events.tsv", trace.as_str()),
+            ("summary.json", json.as_str()),
+        ] {
+            std::fs::write(dir.join(file), data).map_err(|e| e.to_string())?
+        }
+    }
+    println!("{json}");
+    Ok(())
 }

@@ -148,3 +148,111 @@ fn cost_target_shrinks_chunks_with_context_and_keeps_progress() {
         }
     )));
 }
+#[test]
+fn lost_ack_pins_archive_and_records_event_loss() {
+    let mut s = Simulator::default();
+    s.faults.insert(1, infer_testkit::Fault::LostAck);
+    let mut e = Engine::with_limits(
+        s,
+        Limits {
+            events: 1,
+            records: 1,
+            ..Limits::default()
+        },
+    );
+    e.enqueue(req(1, 1), 0).unwrap();
+    e.step(0);
+    e.close(1);
+    e.step(10);
+    assert!(e.inflight());
+    assert!(e.take_terminal(1).is_none());
+    assert!(e.kv().leases() > 0);
+    assert_eq!(e.metrics.events_dropped, 2);
+    assert_eq!(e.metrics.finished, 1);
+}
+#[test]
+fn failed_partial_page_never_hits_cache() {
+    let mut s = Simulator::default();
+    s.faults.insert(1, infer_testkit::Fault::PartialWrite);
+    let mut e = Engine::with_limits(
+        s,
+        Limits {
+            page_size: 1,
+            prefix_pages: 4,
+            ..Limits::default()
+        },
+    );
+    for id in 1..=2 {
+        e.enqueue(req(id, 1), id * 3).unwrap();
+        e.step(id * 3);
+        e.step(id * 3 + 1)
+    }
+    assert_eq!(
+        e.sequence(1).unwrap().state,
+        RequestState::Terminal(FinishReason::Failed("injected partial KV write".into()))
+    );
+    assert_eq!(e.sequence(2).unwrap().progress.reused, 0);
+}
+#[test]
+fn replay_matches_independent_token_history_with_shared_pages_and_slow_consumer() {
+    let mut engine = Engine::with_limits(
+        Simulator::default(),
+        Limits {
+            page_size: 2,
+            chunk: 3,
+            work_tokens: 4,
+            prefix_pages: 12,
+            output: 1,
+            ..Limits::default()
+        },
+    );
+    for tick in 0..100 {
+        if tick % 3 == 0 && tick < 18 {
+            let id = tick / 3;
+            let mut r = req(id, 4);
+            r.prompt = vec![1, 2, 3, 4, id as Token, 7];
+            engine.enqueue(r, tick).unwrap()
+        }
+        engine.step(tick);
+        for id in 0..6 {
+            if tick % 5 == id % 5 {
+                engine.drain_output(id);
+            }
+        }
+    }
+    let events = engine.drain_events();
+    for id in 0..6 {
+        let mut history = vec![1, 2, 3, 4, id as Token, 7];
+        for _ in 0..4 {
+            let token = history.iter().fold(0u32, |sum, &t| {
+                sum.rotate_left(5).wrapping_add(t).wrapping_mul(17)
+            });
+            history.push(token)
+        }
+        let published: Vec<_> = events
+            .iter()
+            .filter_map(|v| match v.kind {
+                EventKind::Output(t) if v.id == id => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, history[6..]);
+    }
+    engine.clear_prefix();
+    assert_eq!(engine.kv().free(), engine.kv().capacity());
+}
+#[test]
+fn invalid_completion_and_zero_length() {
+    let mut sim = Simulator::default();
+    sim.faults.insert(1, infer_testkit::Fault::BadShape);
+    let mut e = Engine::new(sim);
+    e.enqueue(req(1, 0), 0).unwrap();
+    assert_eq!(e.take_terminal(1).unwrap().progress.scheduled, 0);
+    e.enqueue(req(1, 1), 1).unwrap();
+    e.step(1);
+    e.step(2);
+    assert!(matches!(
+        e.take_terminal(1).unwrap().state,
+        RequestState::Terminal(FinishReason::Protocol(_))
+    ));
+}
