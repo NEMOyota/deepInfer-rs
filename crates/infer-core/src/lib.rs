@@ -126,4 +126,6 @@ mod engine;
 pub use engine::*;
 mod kv;
 pub use kv::*;
+mod cost;
 mod prefix;
+pub use cost::*;

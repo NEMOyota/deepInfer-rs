@@ -4,6 +4,12 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Received,
+    Timing {
+        job: Id,
+        predicted: Option<Tick>,
+        observed: Tick,
+        over_target: bool,
+    },
     Submitted(Id, usize),
     Output(Token),
     Finished(FinishReason),
@@ -33,6 +39,7 @@ pub struct Limits {
     pub chunk: usize,
     pub prefix_pages: usize,
     pub namespace: String,
+    pub cost: Option<CostModel>,
     pub output: usize,
 }
 impl Default for Limits {
@@ -46,6 +53,7 @@ impl Default for Limits {
             chunk: 16,
             prefix_pages: 0,
             namespace: "sim-v1".into(),
+            cost: None,
             output: 16,
         }
     }
@@ -60,6 +68,7 @@ pub struct Engine<B> {
     sequences: BTreeMap<Id, Sequence>,
     flight: Option<BatchPlan>,
     next_job: Id,
+    submitted_at: Tick,
     events: VecDeque<Event>,
 }
 impl<B: Backend> Engine<B> {
@@ -85,6 +94,7 @@ impl<B: Backend> Engine<B> {
             sequences: BTreeMap::new(),
             flight: None,
             next_job: 1,
+            submitted_at: 0,
             events: VecDeque::new(),
         }
     }
@@ -177,6 +187,23 @@ impl<B: Backend> Engine<B> {
         }
         let plan = self.flight.take().unwrap();
         self.lease(&plan, false);
+        let predicted = self
+            .limits
+            .cost
+            .as_ref()
+            .and_then(|m| m.predict(&plan.items));
+        self.event(
+            plan.items[0].id,
+            now,
+            EventKind::Timing {
+                job: plan.job,
+                predicted,
+                observed: now.saturating_sub(self.submitted_at),
+                over_target: predicted
+                    .zip(self.limits.cost.as_ref())
+                    .is_some_and(|(p, m)| p > m.target),
+            },
+        );
         let result = c.result.map_err(FinishReason::Failed).and_then(|items| {
             let mut tokens = BTreeMap::new();
             for item in items {
@@ -331,6 +358,16 @@ impl<B: Backend> Engine<B> {
             {
                 continue;
             }
+            let mut i = if let Some(model) = &self.limits.cost {
+                let Some(i) = model.fit(&mut items, i) else {
+                    continue;
+                };
+                i
+            } else {
+                i
+            };
+            i.pages
+                .truncate((i.start + i.tokens.len()).div_ceil(self.limits.page_size));
             remaining -= i.tokens.len();
             items.push(i);
             if remaining == 0 {
@@ -384,6 +421,7 @@ impl<B: Backend> Engine<B> {
                     s.last_service = plan.job;
                     self.event(i.id, now, EventKind::Submitted(plan.job, i.tokens.len()))
                 }
+                self.submitted_at = now;
                 self.flight = Some(plan)
             }
         }

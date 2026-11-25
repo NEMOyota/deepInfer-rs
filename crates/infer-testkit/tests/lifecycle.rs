@@ -106,3 +106,45 @@ fn exact_hit_recomputes_last_page_and_reclaims() {
     e.clear_prefix();
     assert_eq!(e.kv().free(), e.kv().capacity());
 }
+#[test]
+fn cost_target_shrinks_chunks_with_context_and_keeps_progress() {
+    let mut e = Engine::with_limits(
+        Simulator::default(),
+        Limits {
+            cost: Some(CostModel {
+                profile: "cpu/sim/tokens/paged/v1".into(),
+                launch: 0,
+                token: 0,
+                attention: 1,
+                target: 6,
+            }),
+            ..Limits::default()
+        },
+    );
+    let mut r = req(1, 1);
+    r.prompt = vec![1; 9];
+    e.enqueue(r, 0).unwrap();
+    for t in 0..12 {
+        e.step(t)
+    }
+    let events = e.drain_events();
+    let n: Vec<_> = events
+        .iter()
+        .filter_map(|v| {
+            if let EventKind::Submitted(_, n) = v.kind {
+                Some(n)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(n[0], 3);
+    assert_eq!(*n.last().unwrap(), 1);
+    assert!(events.iter().any(|v| matches!(
+        v.kind,
+        EventKind::Timing {
+            over_target: true,
+            ..
+        }
+    )));
+}
