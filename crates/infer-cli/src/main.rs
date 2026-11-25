@@ -1,3 +1,4 @@
+mod model;
 use infer_core::*;
 use infer_hybrid::{Config, Mode};
 use infer_testkit::{Fault, HybridSimulator, Simulator};
@@ -14,6 +15,9 @@ fn main() {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| "mixed".into());
+    if scenario == "model" {
+        return model::run(args);
+    }
     let mut out = None;
     let mut cfg = Config::default();
     let mut simulate_device = false;

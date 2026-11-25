@@ -740,9 +740,12 @@ dependencies = [
 name = "infer-cli"
 version = "0.1.0"
 dependencies = [
+ "candle-core",
+ "infer-candle",
  "infer-core",
  "infer-hybrid",
  "infer-testkit",
+ "serde_json",
 ]
 
 [[package]]

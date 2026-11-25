@@ -7,3 +7,9 @@ version.workspace = true
 infer-core = { path = "../infer-core" }
 infer-testkit = { path = "../infer-testkit" }
 infer-hybrid = {path="../infer-hybrid"}
+infer-candle = { path = "../infer-candle" }
+candle-core = "=0.11.1"
+serde_json = "1"
+
+[features]
+cuda = ["infer-candle/cuda"]
