@@ -256,3 +256,70 @@ fn invalid_completion_and_zero_length() {
         RequestState::Terminal(FinishReason::Protocol(_))
     ));
 }
+#[test]
+fn hybrid_cancel_waits_for_entire_job() {
+    use infer_hybrid::{Config, Mode};
+    let backend = infer_testkit::HybridSimulator::new(
+        Simulator::default(),
+        Config {
+            mode: Mode::Hybrid,
+            ..Config::default()
+        },
+        1 << 18,
+    )
+    .unwrap();
+    let mut e = Engine::new(backend);
+    e.enqueue(req(1, 1), 0).unwrap();
+    e.step(0);
+    e.cancel(1, 1);
+    for t in 1..5 {
+        e.step(t);
+        assert!(e.take_terminal(1).is_none());
+        assert!(e.kv().leases() > 0);
+    }
+    for t in 5..30 {
+        e.step(t)
+    }
+    assert_eq!(e.take_terminal(1).unwrap().progress.output, 0);
+    assert_eq!(e.kv().free(), e.kv().capacity());
+}
+#[test]
+fn backend_contract_observes_inflight_limit_and_private_writes() {
+    let mut backend = Simulator::default();
+    let mut plan = BatchPlan {
+        job: 1,
+        page_size: 2,
+        items: vec![BatchItem {
+            id: 1,
+            phase: Phase::Prefill,
+            start: 0,
+            tokens: vec![42],
+            sample: true,
+            generated: 0,
+            pages: vec![PageHandle {
+                slot: 0,
+                generation: 1,
+            }],
+        }],
+    };
+    assert!(matches!(backend.submit(&plan, 0), SubmitOutcome::Accepted));
+    plan.job = 2;
+    assert!(matches!(
+        backend.submit(&plan, 0),
+        SubmitOutcome::Rejected(_)
+    ));
+    assert!(backend.poll(1)[0].result.is_ok());
+    assert!(matches!(backend.submit(&plan, 1), SubmitOutcome::Accepted));
+    assert_eq!(
+        backend.poll(2)[0].result.as_ref().unwrap_err(),
+        "KV overwrite"
+    );
+    plan.items[0].pages[0].generation += 1;
+    plan.items[0].start = 1;
+    plan.job = 3;
+    backend.submit(&plan, 2);
+    assert_eq!(
+        backend.poll(3)[0].result.as_ref().unwrap_err(),
+        "unwritten KV read"
+    );
+}

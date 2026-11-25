@@ -18,9 +18,32 @@ pub struct Simulator {
     // Store one current generation per physical slot, including partially written failed pages.
     memory: BTreeMap<usize, (u64, Vec<Option<Token>>)>,
     pub separate_phases: bool,
+    active: Option<Id>,
     pending: Vec<(Tick, Completion)>,
 }
 impl Simulator {
+    fn validate(&self, p: &BatchPlan) -> Result<(), String> {
+        let head = p.items.first().ok_or("empty batch")?;
+        if self.active.is_some() {
+            return Err("backend busy".into());
+        }
+        if p.page_size == 0 {
+            return Err("zero page size".into());
+        }
+        for i in &p.items {
+            if self.separate_phases && i.phase != head.phase {
+                return Err("mixed batch unsupported".into());
+            }
+            let end = i
+                .start
+                .checked_add(i.tokens.len())
+                .ok_or("position overflow")?;
+            if i.tokens.is_empty() || end.div_ceil(p.page_size) > i.pages.len() {
+                return Err("invalid token span".into());
+            }
+        }
+        Ok(())
+    }
     fn execute(
         &mut self,
         p: &BatchPlan,
@@ -40,9 +63,11 @@ impl Simulator {
                 }
                 if *generation < h.generation {
                     *generation = h.generation;
-                    cells.fill(None)
+                    *cells = vec![None; p.page_size]
                 }
-                let cell = &mut cells[pos % p.page_size];
+                let cell = cells
+                    .get_mut(pos % p.page_size)
+                    .ok_or("incompatible page size")?;
                 let value = if pos < i.start {
                     cell.ok_or("unwritten KV read")?
                 } else {
@@ -82,10 +107,14 @@ impl Backend for Simulator {
         }
     }
     fn submit(&mut self, p: &BatchPlan, now: Tick) -> SubmitOutcome {
+        if let Err(e) = self.validate(p) {
+            return SubmitOutcome::Rejected(e);
+        }
         let fault = self.faults.remove(&p.job);
         if matches!(fault, Some(Fault::Reject)) {
             return SubmitOutcome::Rejected("injected refusal".into());
         }
+        self.active = Some(p.job);
         let mut result = self.execute(p, fault);
         if matches!(fault, Some(Fault::BadShape)) {
             result = Ok(vec![])
@@ -109,6 +138,9 @@ impl Backend for Simulator {
             .pending
             .drain(..)
             .partition::<Vec<_>, _>(|(at, _)| *at <= now);
+        if ready.iter().any(|(_, c)| Some(c.job) == self.active) {
+            self.active = None
+        }
         self.pending = pending;
         ready.into_iter().map(|(_, c)| c).collect()
     }
@@ -149,3 +181,5 @@ mod tests {
         );
     }
 }
+mod hybrid;
+pub use hybrid::HybridSimulator;

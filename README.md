@@ -44,3 +44,22 @@ done
 
 B10 计划固定权重与输入、独立生成 logits 参考，再接入 CPU 单请求、真实批处理和 KV。Qwen2.5-0.5B 属于 dense 模型。B11 在真实后端上测量同步基线和异步重叠，B12 根据瓶颈选择设备优化。
 
+
+## H01 混合执行
+
+`infer-hybrid` 接收独立专家组，以显式操作确认驱动 CPU、GPU 和拷贝状态机。每个权重槽自带 generation，加载与计算期间持有 pin。淘汰只丢弃设备副本。暂存字节和拷贝 lane 共同限制传输，预取深度控制可提前发起加载的专家数。模拟器为每个操作产生单独的完成确认。引擎只在全部子操作完成并取得模拟 KV 结果后收到整批完成事件。
+
+| 模式 | Prefill | Decode |
+|---|---|---|
+| cpu | CPU | CPU |
+| gpu | 缺失权重按块加载后执行 | 同左 |
+| hybrid | GPU streaming，超大专家转 CPU | 驻留专家走 GPU，其余走 CPU，传输激活与结果 |
+
+```sh
+cargo run -p infer-cli -- mixed --execution hybrid --simulate \
+  --gpu-resident-mib 4 --staging-mib 2 --transfer-chunk-kib 1024 \
+  --prefetch-depth 2 --cpu-workers 2 --sim-transfer-mib-per-tick 1 --out reports/hybrid
+python3 scripts/check_scenarios.py
+```
+
+GPU 与 hybrid 需要显式传入 `--simulate`。预取消融使用 `--prefetch-depth 0`。报告另含 operations.tsv，可按 job、op、slot/generation 对照派发与完成。summary.json 记录逻辑传输字节、CPU/GPU 任务、缓存命中、暂存峰值、预算与请求结果。模拟权重、路由与 token 校验函数均为合成数据；真实 pinned memory、DMA、线程池、kernel、weighted merge 与 MoE 数值计算留待设备后端接入。本阶段验证使用 CPU 运行，真实 GPU 测试未执行。

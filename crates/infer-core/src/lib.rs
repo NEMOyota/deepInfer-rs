@@ -129,3 +129,8 @@ pub use kv::*;
 mod cost;
 mod prefix;
 pub use cost::*;
+/// Optional drain-only access to backend diagnostics through the engine.
+pub trait TraceSource {
+    type Entry;
+    fn drain_trace(&mut self) -> impl Iterator<Item = Self::Entry>;
+}

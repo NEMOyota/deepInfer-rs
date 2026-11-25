@@ -1,5 +1,6 @@
 use infer_core::*;
-use infer_testkit::{Fault, Simulator};
+use infer_hybrid::{Config, Mode};
+use infer_testkit::{Fault, HybridSimulator, Simulator};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -14,11 +15,40 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| "mixed".into());
     let mut out = None;
+    let mut cfg = Config::default();
+    let mut simulate_device = false;
+    let mut rate = 1 << 20;
     while let Some(k) = args.next() {
+        let mut numeric = |scale: usize| {
+            args.next()
+                .ok_or_else(|| format!("missing {k} value"))?
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_mul(scale))
+                .ok_or_else(|| format!("invalid {k} value"))
+        };
         match k.as_str() {
+            "--simulate" => simulate_device = true,
+            "--execution" => {
+                cfg.mode = match args.next().as_deref() {
+                    Some("cpu") => Mode::Cpu,
+                    Some("gpu") => Mode::Gpu,
+                    Some("hybrid") => Mode::Hybrid,
+                    _ => return Err("choose cpu, gpu or hybrid".into()),
+                }
+            }
+            "--gpu-resident-mib" => cfg.resident_bytes = numeric(1 << 20)?,
+            "--staging-mib" => cfg.staging_bytes = numeric(1 << 20)?,
+            "--transfer-chunk-kib" => cfg.chunk_bytes = numeric(1 << 10)?,
+            "--prefetch-depth" => cfg.prefetch_depth = numeric(1)?,
+            "--cpu-workers" => cfg.cpu_workers = numeric(1)?,
+            "--sim-transfer-mib-per-tick" => rate = numeric(1 << 20)?,
             "--out" => out = Some(PathBuf::from(args.next().ok_or("missing output path")?)),
             _ => return Err(format!("unknown option {k}")),
         }
+    }
+    if cfg.mode != Mode::Cpu && !simulate_device {
+        return Err("GPU and hybrid modes require --simulate".into());
     }
     let mut sim = Simulator::default();
     let mut limits = Limits {
@@ -26,7 +56,7 @@ fn run() -> Result<(), String> {
         chunk: 3,
         work_tokens: 5,
         cost: Some(CostModel {
-            profile: "cpu/simulator/token/paged/v1".into(),
+            profile: format!("{:?}/synthetic-experts/u32/paged/v1", cfg.mode),
             launch: 1,
             token: 1,
             attention: 1,
@@ -73,7 +103,7 @@ fn run() -> Result<(), String> {
     simulate(
         scenario.as_str(),
         arrivals,
-        Engine::with_limits(sim, limits),
+        Engine::with_limits(HybridSimulator::new(sim, cfg, rate)?, limits),
         out,
     )
 }
@@ -84,6 +114,25 @@ struct Row {
     times: Vec<Tick>,
     tokens: Vec<Token>,
     reused: usize,
+}
+impl Row {
+    fn json(&self, id: Id) -> String {
+        let ttft = self
+            .times
+            .first()
+            .map_or_else(|| "null".into(), |tick| (tick - self.arrived).to_string());
+        let itl: Vec<_> = self
+            .times
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect();
+        format!(
+            "{{\"id\":{id},\"status\":{},\"output\":{:?},\"ttft\":{ttft},\"itl\":{itl:?},\"reused_tokens\":{}}}",
+            quote(&self.status),
+            self.tokens,
+            self.reused
+        )
+    }
 }
 fn quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -98,12 +147,14 @@ fn quote(s: &str) -> String {
     out.push('"');
     out
 }
-fn simulate<B: Backend>(
+fn simulate(
     name: &str,
     arrivals: &[(Tick, Id, usize, usize)],
-    mut e: Engine<B>,
+    mut e: Engine<HybridSimulator>,
     out: Option<PathBuf>,
 ) -> Result<(), String> {
+    let mut operations =
+        String::from("tick\tjob\top\tgroup\texpert\tkind\toffset\tbytes\tweight\tevent\n");
     let mut rows = BTreeMap::<Id, Row>::new();
     let mut trace = String::from("tick\tid\tevent\n");
     for t in 0..10_000 {
@@ -131,6 +182,22 @@ fn simulate<B: Backend>(
             }
         }
         e.step(t);
+        for (tick, op, ack) in e.drain_backend_trace() {
+            writeln!(
+                operations,
+                "{tick}\t{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{:?}\t{}",
+                op.job,
+                op.op,
+                op.group,
+                op.expert,
+                op.kind,
+                op.offset,
+                op.bytes,
+                op.weight,
+                if ack { "completed" } else { "dispatched" }
+            )
+            .unwrap()
+        }
         for v in e.drain_events() {
             writeln!(trace, "{}\t{}\t{:?}", v.tick, v.id, v.kind).unwrap();
             let row = rows.get_mut(&v.id).unwrap();
@@ -163,14 +230,39 @@ fn simulate<B: Backend>(
     if e.kv().free() != e.kv().capacity() {
         return Err("KV leak".into());
     }
-    let requests=rows.iter().map(|(id,r)|{
- let ttft=r.times.first().map_or_else(||"null".into(),|t|(t-r.arrived).to_string());
- let itl:Vec<_>=r.times.windows(2).map(|ts|ts[1]-ts[0]).collect();
- format!("{{\"id\":{id},\"status\":{},\"output\":{:?},\"ttft\":{ttft},\"itl\":{itl:?},\"reused_tokens\":{}}}",quote(&r.status),r.tokens,r.reused)
- }).collect::<Vec<_>>().join(",\n");
+    let requests = rows
+        .iter()
+        .map(|(id, row)| row.json(*id))
+        .collect::<Vec<_>>()
+        .join(",\n");
     let m = &e.metrics;
+    let limits = e.limits();
+    let budget = format!(
+        "{{\"work_tokens_per_batch\":{},\"peak_work_tokens\":{},\"peak_active\":{},\"peak_waiting\":{},\"peak_leases\":{},\"profile\":{}}}",
+        limits.work_tokens,
+        m.peak_work,
+        m.peak_active,
+        m.peak_waiting,
+        m.peak_leases,
+        quote(limits.cost.as_ref().map_or("fixed", |m| m.profile.as_str()))
+    );
+    let h = e.backend().stats();
+    let hybrid = format!(
+        "{{\"mode\":\"{:?}\",\"simulated\":true,\"weight_h2d_bytes\":{},\"activation_d2h_bytes\":{},\"result_h2d_bytes\":{},\"cpu_tasks\":{},\"gpu_tasks\":{},\"cache_hits\":{},\"prefetched\":{},\"staging_peak_bytes\":{},\"evictions\":{},\"trace_dropped\":{}}}",
+        e.backend().mode,
+        h.weight_h2d,
+        h.activation_d2h,
+        h.result_h2d,
+        h.cpu,
+        h.gpu,
+        h.hits,
+        h.prefetched,
+        h.staging_peak,
+        h.evictions,
+        e.backend().dropped_ops
+    );
     let json = format!(
-        "{{\"scenario\":{},\"unit\":\"logical ticks\",\"requests\":[{}],\"work_tokens\":{},\"output_tokens\":{},\"jobs_completed\":{},\"observed_ticks\":{},\"predicted_ticks\":{},\"absolute_error_ticks\":{},\"over_target\":{},\"peak_pages\":{},\"final_used_pages\":{},\"final_leases\":{},\"events_dropped\":{}}}",
+        "{{\"budget\":{budget},\"device\":{hybrid},\"scenario\":{},\"unit\":\"logical ticks\",\"requests\":[{}],\"work_tokens\":{},\"output_tokens\":{},\"jobs_completed\":{},\"observed_ticks\":{},\"predicted_ticks\":{},\"absolute_error_ticks\":{},\"over_target\":{},\"peak_pages\":{},\"final_used_pages\":{},\"final_leases\":{},\"events_dropped\":{}}}",
         quote(name),
         requests,
         m.work,
@@ -189,6 +281,7 @@ fn simulate<B: Backend>(
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for (file, data) in [
             ("events.tsv", trace.as_str()),
+            ("operations.tsv", operations.as_str()),
             ("summary.json", json.as_str()),
         ] {
             std::fs::write(dir.join(file), data).map_err(|e| e.to_string())?

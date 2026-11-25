@@ -1,3 +1,4 @@
+mod scheduler;
 use crate::*;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -64,6 +65,10 @@ impl Default for Limits {
 }
 #[derive(Default, Debug)]
 pub struct Metrics {
+    pub peak_work: usize,
+    pub peak_active: usize,
+    pub peak_waiting: usize,
+    pub peak_leases: usize,
     pub events_dropped: u64,
     pub received: u64,
     pub rejected: u64,
@@ -139,8 +144,11 @@ impl<B: Backend> Engine<B> {
                 self.metrics.jobs += 1;
                 self.metrics.observed_ticks += observed;
                 if let Some(p) = predicted {
-                    self.metrics.predicted_ticks += p;
-                    self.metrics.prediction_abs_error += p.abs_diff(*observed)
+                    self.metrics.predicted_ticks = self.metrics.predicted_ticks.saturating_add(*p);
+                    self.metrics.prediction_abs_error = self
+                        .metrics
+                        .prediction_abs_error
+                        .saturating_add(p.abs_diff(*observed))
                 }
                 self.metrics.over_target += u64::from(*over_target)
             }
@@ -212,7 +220,8 @@ impl<B: Backend> Engine<B> {
         if zero {
             self.finish(id, FinishReason::Length, now)
         } else {
-            self.waiting.push_back(id)
+            self.waiting.push_back(id);
+            self.metrics.peak_waiting = self.metrics.peak_waiting.max(self.waiting.len());
         }
         Ok(())
     }
@@ -229,28 +238,6 @@ impl<B: Backend> Engine<B> {
         self.waiting.retain(|i| *i != id);
         s.state = RequestState::Terminal(reason.clone());
         self.event(id, now, EventKind::Finished(reason));
-    }
-    fn item(&self, id: Id, limit: usize) -> BatchItem {
-        let s = &self.sequences[&id];
-        let start = s.progress.computed;
-        let (phase, tokens) = if start < s.request.prompt.len() {
-            (
-                Phase::Prefill,
-                s.request.prompt[start..start + limit.min(s.request.prompt.len() - start)].to_vec(),
-            )
-        } else {
-            (Phase::Decode, vec![s.pending.expect("decode input")])
-        };
-        let tokens_len = tokens.len();
-        BatchItem {
-            id,
-            start,
-            phase,
-            tokens,
-            sample: start + tokens_len >= s.request.prompt.len(),
-            generated: s.progress.generated,
-            pages: s.pages[..(start + tokens_len).div_ceil(self.limits.page_size)].to_vec(),
-        }
     }
     fn complete(&mut self, c: Completion, now: Tick) {
         if self.flight.as_ref().map(|p| p.job) != Some(c.job) {
@@ -337,6 +324,15 @@ impl<B: Backend> Engine<B> {
     pub fn kv(&self) -> &KvManager {
         &self.kv
     }
+    pub fn drain_backend_trace(&mut self) -> impl Iterator<Item = B::Entry>
+    where
+        B: TraceSource,
+    {
+        self.backend.drain_trace()
+    }
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -407,46 +403,6 @@ impl<B: Backend> Engine<B> {
             s.last_service = self.next_job.saturating_sub(1);
         }
     }
-    fn select(&self) -> Vec<BatchItem> {
-        let mut remaining = self.limits.work_tokens;
-        let mut items = Vec::new();
-        let mut candidates: Vec<_> = self
-            .sequences
-            .values()
-            .filter(|s| s.state == RequestState::Active)
-            .collect();
-        candidates.sort_by_key(|s| (s.last_service, s.request.id));
-        for s in candidates {
-            let id = s.request.id;
-            if s.state != RequestState::Active || s.output.len() >= self.limits.output {
-                continue;
-            }
-            let i = self.item(id, remaining.min(self.limits.chunk));
-            if !self.backend.capabilities().mixed
-                && items
-                    .first()
-                    .is_some_and(|head: &BatchItem| head.phase != i.phase)
-            {
-                continue;
-            }
-            let mut i = if let Some(model) = &self.limits.cost {
-                let Some(i) = model.fit(&mut items, i) else {
-                    continue;
-                };
-                i
-            } else {
-                i
-            };
-            i.pages
-                .truncate((i.start + i.tokens.len()).div_ceil(self.limits.page_size));
-            remaining -= i.tokens.len();
-            items.push(i);
-            if remaining == 0 {
-                break;
-            }
-        }
-        items
-    }
     pub fn step(&mut self, now: Tick) {
         let expired: Vec<_> = self
             .sequences
@@ -467,7 +423,13 @@ impl<B: Backend> Engine<B> {
             return;
         }
         self.admit();
-        let items = self.select();
+        self.metrics.peak_active = self.metrics.peak_active.max(
+            self.sequences
+                .values()
+                .filter(|s| s.state == RequestState::Active)
+                .count(),
+        );
+        let items = scheduler::select(&self.sequences, &self.limits, self.backend.capabilities());
         if items.is_empty() {
             return;
         }
@@ -478,6 +440,7 @@ impl<B: Backend> Engine<B> {
         };
         self.next_job += 1;
         self.lease(&plan, true);
+        self.metrics.peak_leases = self.metrics.peak_leases.max(self.kv.leases());
         match self.backend.submit(&plan, now) {
             SubmitOutcome::Rejected(e) => {
                 self.lease(&plan, false);
@@ -486,6 +449,10 @@ impl<B: Backend> Engine<B> {
                 }
             }
             SubmitOutcome::Accepted | SubmitOutcome::Unknown => {
+                self.metrics.peak_work = self
+                    .metrics
+                    .peak_work
+                    .max(plan.items.iter().map(|i| i.tokens.len()).sum());
                 for i in &plan.items {
                     let s = self.sequences.get_mut(&i.id).unwrap();
                     s.progress.scheduled += i.tokens.len();

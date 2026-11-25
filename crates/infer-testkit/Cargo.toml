@@ -5,3 +5,4 @@ version.workspace = true
 
 [dependencies]
 infer-core = { path = "../infer-core" }
+infer-hybrid = {path="../infer-hybrid"}

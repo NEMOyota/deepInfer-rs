@@ -1,0 +1,6 @@
+[package]
+name = "infer-hybrid"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+infer-core = {path="../infer-core"}

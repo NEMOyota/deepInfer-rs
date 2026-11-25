@@ -7,6 +7,7 @@ name = "infer-cli"
 version = "0.1.0"
 dependencies = [
  "infer-core",
+ "infer-hybrid",
  "infer-testkit",
 ]
 
@@ -15,8 +16,16 @@ name = "infer-core"
 version = "0.1.0"
 
 [[package]]
+name = "infer-hybrid"
+version = "0.1.0"
+dependencies = [
+ "infer-core",
+]
+
+[[package]]
 name = "infer-testkit"
 version = "0.1.0"
 dependencies = [
  "infer-core",
+ "infer-hybrid",
 ]
