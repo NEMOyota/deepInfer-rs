@@ -82,3 +82,27 @@ fn old_request_rotates_and_separate_phases_finish() {
     }
     assert_eq!(e.sequence(1).unwrap().progress.computed, 11);
 }
+#[test]
+fn exact_hit_recomputes_last_page_and_reclaims() {
+    let mut e = Engine::with_limits(
+        Simulator::default(),
+        Limits {
+            page_size: 2,
+            prefix_pages: 4,
+            chunk: 1,
+            ..Limits::default()
+        },
+    );
+    for id in 1..=2 {
+        let mut r = req(id, 2);
+        r.prompt = vec![5, 6, 7, 8];
+        e.enqueue(r, id * 10).unwrap();
+        for t in id * 10..id * 10 + 8 {
+            e.step(t)
+        }
+    }
+    assert_eq!(e.sequence(2).unwrap().progress.reused, 2);
+    assert_eq!(e.drain_output(1), e.drain_output(2));
+    e.clear_prefix();
+    assert_eq!(e.kv().free(), e.kv().capacity());
+}

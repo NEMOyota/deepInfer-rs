@@ -31,6 +31,8 @@ pub struct Limits {
     pub active: usize,
     pub work_tokens: usize,
     pub chunk: usize,
+    pub prefix_pages: usize,
+    pub namespace: String,
     pub output: usize,
 }
 impl Default for Limits {
@@ -42,12 +44,15 @@ impl Default for Limits {
             active: 8,
             work_tokens: 64,
             chunk: 16,
+            prefix_pages: 0,
+            namespace: "sim-v1".into(),
             output: 16,
         }
     }
 }
 pub struct Engine<B> {
     kv: KvManager,
+    cache: crate::prefix::PrefixCache,
     limits: Limits,
     closed: bool,
     waiting: VecDeque<Id>,
@@ -71,6 +76,7 @@ impl<B: Backend> Engine<B> {
                 && backend.capabilities().paged_storage
         );
         Self {
+            cache: Default::default(),
             kv: KvManager::new(limits.pages, limits.page_size),
             limits,
             closed: false,
@@ -203,6 +209,16 @@ impl<B: Backend> Engine<B> {
             };
             s.progress.computed += item.tokens.len();
             s.progress.kv_valid = s.progress.computed;
+            let sz = self.limits.page_size;
+            for page in item.start / sz..s.progress.kv_valid.min(s.request.prompt.len()) / sz {
+                self.cache.publish(
+                    &self.limits.namespace,
+                    &s.request.prompt[..(page + 1) * sz],
+                    s.pages[page],
+                    self.limits.prefix_pages,
+                    &mut self.kv,
+                );
+            }
             if let Some(t) = tokens[&id] {
                 s.pending = Some(t);
                 s.progress.generated += 1;
@@ -254,6 +270,9 @@ impl<B: Backend> Engine<B> {
             assert!(ok)
         }
     }
+    pub fn clear_prefix(&mut self) {
+        while self.cache.evict(&mut self.kv) {}
+    }
     fn admit(&mut self) {
         let active = self
             .sequences
@@ -265,14 +284,25 @@ impl<B: Backend> Engine<B> {
                 break;
             };
             let s = self.sequences.get_mut(&id).unwrap();
-            let Some(pages) = self.kv.reserve(
-                s.request
-                    .capacity()
-                    .unwrap()
-                    .div_ceil(self.limits.page_size),
-            ) else {
+            let size = self.limits.page_size;
+            let mut pages = self
+                .cache
+                .lookup(&self.limits.namespace, &s.request.prompt, size);
+            for h in &pages {
+                assert!(self.kv.retain(*h, Reference::Owner))
+            }
+            let need = s.request.capacity().unwrap().div_ceil(size) - pages.len();
+            while self.kv.free() < need && self.cache.evict(&mut self.kv) {}
+            let Some(private) = self.kv.reserve(need) else {
+                for h in pages {
+                    assert!(self.kv.release(h, Reference::Owner))
+                }
                 break;
             };
+            s.progress.reused = pages.len() * size;
+            s.progress.computed = s.progress.reused;
+            s.progress.kv_valid = s.progress.reused;
+            pages.extend(private);
             self.waiting.pop_front();
             s.pages = pages;
             s.state = RequestState::Active;
