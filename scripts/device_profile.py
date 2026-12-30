@@ -23,7 +23,7 @@ def union(events, start, end):
     return busy
 
 
-def summarize(path, tokens, details, timeline, device, sample_bytes):
+def summarize(path, tokens, details, timeline, device, sample_bytes, prefill=False):
     name = path.stem
     n = int(re.search(r"-b(\d+)$", name)[1])
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -42,8 +42,29 @@ def summarize(path, tokens, details, timeline, device, sample_bytes):
         fences.append(end)
     if len(fences) < 2:
         raise ValueError(f"{path}: no consecutive full-width greedy copies")
-    a, b = fences[-1], fences[0]
-    steps = len(fences) - 1
+    if prefill:
+        # Only a single sequence has unambiguous boundaries here. The previous
+        # burst ends with a one-row greedy readout. Use the next host upload
+        # through the first greedy receipt, including all prefill chunks.
+        if n != 1 or len(fences) != tokens:
+            raise ValueError("prefill analysis needs a complete final C1 burst")
+        b = fences[-1]
+        prior = con.execute(
+            "SELECT end,bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=2 "
+            "AND deviceId=? AND end < ? ORDER BY end DESC LIMIT 1",(device,b)
+        ).fetchone()
+        if prior is None or prior[1]!=sample_bytes:
+            raise ValueError("missing end of the preceding C1 burst")
+        a = con.execute(
+            "SELECT min(start) FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=1 "
+            "AND deviceId=? AND start>=? AND end<?",(device,prior[0],b)
+        ).fetchone()[0]
+        if a is None:
+            raise ValueError("no input upload between bursts")
+        steps=1
+    else:
+        a, b = fences[-1], fences[0]
+        steps = len(fences) - 1
     unit = steps * 1000
     groups = {}
     for typ, label in [("KERNEL", "shortName"), ("RUNTIME", "nameId")]:
@@ -83,7 +104,8 @@ def summarize(path, tokens, details, timeline, device, sample_bytes):
                    for row in timeline if row["trace"]==name and row["track"]=="KERNEL"
                    and "nccl" in row["event"].lower()]
     con.close()
-    return dict(trace=name,steps=steps,first_receipt_ns=a,last_receipt_ns=b,
+    anchors = {"input_upload_ns":a, "first_receipt_ns":b} if prefill else {"first_receipt_ns":a, "last_receipt_ns":b}
+    return dict(trace=name,steps=steps,**anchors,
                 collective_calls=len(collectives)/steps,collective_us=round(union(collectives,0,b-a)/unit,3),
                 wall_us=round((b-a)/unit,3),
                 kernel_union_us=round(kernels/unit,3),device_gap_us=round((b-a-dev)/unit,3),
@@ -96,6 +118,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=6)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--bytes", type=int, choices=(4,8), default=4, help="bytes per sampled row")
+    parser.add_argument("--prefill", action="store_true", help="last C1 input upload through first token receipt")
     parser.add_argument("--timeline", action="store_true")
     parser.add_argument("traces", nargs="+", type=Path)
     args=parser.parse_args()
@@ -110,8 +133,8 @@ def main():
         con.close()
         if not devices:
             raise ValueError(f"{p}: missing kernels")
-        rows.extend(summarize(p,args.tokens,details,timeline,d,args.bytes) for d in devices)
-    tables={"decode":rows, "events":details}
+        rows.extend(summarize(p,args.tokens,details,timeline,d,args.bytes,args.prefill) for d in devices)
+    tables={("prefill" if args.prefill else "decode"):rows, "events":details}
     if args.timeline:
         tables["timeline"] = timeline
     for name, table in tables.items():
