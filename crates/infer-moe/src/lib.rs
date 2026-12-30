@@ -3,3 +3,6 @@
 pub mod checkpoint;
 mod partition;
 pub use partition::{ExpertShape, Partition};
+
+#[cfg(feature = "cuda")]
+pub mod cuda;

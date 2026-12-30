@@ -935,6 +935,7 @@ name = "infer-moe"
 version = "0.1.0"
 dependencies = [
  "candle-core",
+ "cudarc",
  "half",
  "serde_json",
  "tempfile",
