@@ -108,3 +108,21 @@ python3 scripts/serve_tails.py --windows "$RUN"/{a1,b1,b2,a2}
 单独启动一份诊断服务，在 JSON 配置中增加 `"step_trace": "/absolute/new/directory/steps.csv"`，路径使用诊断输出目录下尚不存在的文件，确保父目录已存在。再次运行 `serve_load.py` 并让服务正常退出。通过 `python3 scripts/serve_tails.py --trace /absolute/new/directory > intervals.csv` 把事件与 HTTP 请求 ID、输出序号对齐。每行包含相邻两个输出之间经历的调度步数、同一副本累计处理的提示 token 数、最后一步内的解码行数和实测图命中情况。`server_gap_us` 是引擎看到的相邻回执时间差，包含进程间调度和通信。设备算子时间另用 Nsight 测量。
 
 诊断只在内存中暂存前 1,048,576 条事件，退出时写入文件。超出上限会返回错误。调度事件只记录请求编号、数量和时间等元数据，不记录提示或输出 token。压测客户端的 `raw.jsonl` 单独保存了每条输出，仅在可留存输入输出的测试环境中使用。
+
+### 只在混排时留出解码预算
+
+在已有的 JSON 配置中可单独设置以下两个选项。
+
+* `"reserve_decode": true` 在遇到解码行之前为它们各留一个 token 的预算，最多保留总预算减一。调度仍按上次服务时间和请求编号排序，预算为 1 时沿用原顺序。预留不会绕过成本检查。
+* `"mixed_budget": 224` 将该步的**总** token 预算限制在 224 以内，包括预留部分。纯预填充与纯解码仍使用常规预算。触发条件为当前存在两类可调度请求且执行器支持混排。
+
+默认值分别为 `false` 和 `0`。缩小每步预算会增加长输入的分块数，需同时核对 TTFT 和逐请求输出停顿。单卡、TP 和多副本使用同一调度逻辑，每个副本独立判断竞争。选项不保证请求的等待上限。
+
+对分波测试，可将已排空的追踪转换为 `device_alignment` 的输入。下例保留请求 13 的输入历史，再尝试把同副本的请求 23 前后移动一步。仅当请求顺序、长度与边界都有效时生成对照。
+
+```sh
+python3 scripts/serve_replay.py ./forced /path/to/diagnostic-run \
+  --case waves --slot 13 --shift 23:-1 --shift 23:1 --probe 0 2 3 39 40 41
+```
+
+生成的 `probes.json` 和 `raw.jsonl` 固定请求顺序与分块。真实地址、并发时序和传输延迟由新运行决定。重放可用来分离批次变化和计算实现变化，不能用来测 HTTP 延迟。
