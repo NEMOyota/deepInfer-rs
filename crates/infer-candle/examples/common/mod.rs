@@ -31,8 +31,12 @@ pub fn load(
         "cpu" | "cuda" | "flash" => (Kernels::Reference, vec![]),
         "scatter" => (Kernels::Scatter, vec![]),
         "rotary" => (Kernels::Rotary, vec![]),
-        "graph" => (
-            Kernels::Rotary,
+        "graph" | "tile64" | "tile128" => (
+            match mode {
+                "tile64" => Kernels::Tiled(infer_candle::TileLimit::Rows64),
+                "tile128" => Kernels::Tiled(infer_candle::TileLimit::Rows128),
+                _ => Kernels::Rotary,
+            },
             [1, 2, 4, 8, 16, 32, 64, 128]
                 .into_iter()
                 .filter(|w| *w <= pages)

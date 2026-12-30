@@ -160,3 +160,148 @@ fn rotary_matches_paged_reference() {
 fn replay_refreshes_offsets_and_swapped_rows() {
     check(Kernels::Rotary, 0., 0., true)
 }
+
+/// Non-contiguous logical pages, GQA, growing prefixes and mixed decode rows.
+/// The reference gathers the physical rows and applies a dense FP32 causal mask.
+#[test]
+#[ignore = "requires an SM80+ CUDA device"]
+fn prefill_tiles_match_dense_attention() -> Result<()> {
+    use super::attention::{AttentionPlan, Cache};
+    let dev = Device::new_cuda(0)?;
+    let inputs = |rows: usize, heads: usize, d: usize, seed: u32| -> Result<Tensor> {
+        let mut state = seed;
+        let values: Vec<f32> = (0..rows * heads * d)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 21) as f32 - 1024.) / 1024.
+            })
+            .collect();
+        Tensor::from_vec(values, (rows, heads, d), &Device::Cpu)
+    };
+    let upload = |t: &Tensor| t.to_dtype(DType::F16)?.to_device(&dev);
+    let mut worst = 0f32;
+    for (d, heads, kv_heads) in [(64, 14, 2), (128, 8, 2)] {
+        let reference = Cache {
+            pool: None,
+            k: inputs(256, kv_heads, d, 408)?,
+            v: inputs(256, kv_heads, d, 619)?,
+        };
+        let cache = Cache {
+            pool: None,
+            k: upload(&reference.k)?,
+            v: upload(&reference.v)?,
+        };
+        let cases = [
+            vec![part(1, 16, 1, &[2, 9], true), part(2, 31, 1, &[1, 4], true)],
+            vec![part(1, 15, 9, &[2, 9], true), part(2, 31, 1, &[1, 4], true)],
+            vec![
+                part(1, 21, 119, &[2, 9, 5, 7, 6, 3, 10, 11, 0], true),
+                part(2, 31, 1, &[1, 4], true),
+                part(3, 0, 33, &[12, 8, 13], true),
+            ],
+        ];
+        for items in cases {
+            let n = items.iter().map(|x| x.tokens.len()).sum();
+            let plan = BatchPlan {
+                items,
+                page_size: 16,
+                job: 9,
+            };
+            let q = inputs(n, heads, d, 833)?;
+            let expected = reference
+                .attend(&AttentionPlan::Candle(&plan), &q)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let q = upload(&q)?;
+            for mode in [
+                Kernels::Rotary,
+                Kernels::Tiled(TileLimit::Rows64),
+                Kernels::Tiled(TileLimit::Rows128),
+            ] {
+                let plan = super::flash::FlashPlan::new(&plan, heads, kv_heads, &dev, mode, None)?;
+                let out = plan
+                    .run(&cache, &q)?
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                assert_eq!(out.len(), expected.len());
+                let max = delta(&out, &expected);
+                eprintln!("paged {mode:?} dim={d}, tokens={n}, max={max}");
+                worst = worst.max(max);
+                let pairs = out
+                    .iter()
+                    .zip(&expected)
+                    .enumerate()
+                    .map(|(i, (&v, &e))| (i, (v - e).abs()));
+                let (i, _) = pairs.clone().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                let mut rows = std::collections::BTreeMap::new();
+                for (j, _) in pairs.filter(|(_, d)| *d >= 0.002) {
+                    *rows.entry(j / (heads * d)).or_insert(0) += 1;
+                }
+                if max >= 0.002 {
+                    eprintln!(
+                        "worst @ row {} head {} lane {}, out={} ref={} rows={rows:?}",
+                        i / (heads * d),
+                        i / d % heads,
+                        i % d,
+                        out[i],
+                        expected[i]
+                    );
+                }
+            }
+        }
+    }
+    assert!(worst < 0.002, "incorrect tiled attention");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an SM80+ CUDA device"]
+fn no_head_loses_the_diagonal_at_a_fractional_gqa_tile_boundary() -> Result<()> {
+    use crate::attention::Cache;
+    let dev = Device::new_cuda(0)?;
+    // Q=K=0 gives equal attention. Only the key at position 128 carries
+    // a nonzero value. Every head of that query must therefore see 1/129.
+    let mut failures = 0;
+    for (tile, mode, start) in [
+        (16, Kernels::Rotary, 21),
+        (64, Kernels::Tiled(TileLimit::Rows64), 119),
+        (128, Kernels::Tiled(TileLimit::Rows128), 110),
+    ] {
+        let n = 132 - start;
+        assert_eq!(tile, mode.query_tile(n, 1, 7));
+        let plan = BatchPlan {
+            job: 1,
+            page_size: 16,
+            items: vec![part(1, start, n, &[0, 1, 2, 3, 4, 5, 6, 7, 8], true)],
+        };
+        let f = crate::flash::FlashPlan::new(&plan, 7, 1, &dev, mode, None)?;
+        for d in [64, 128] {
+            let q = Tensor::zeros((n, 7, d), DType::F16, &dev)?;
+            let mut v = vec![0f32; 144 * d];
+            v[128 * d..129 * d].fill(1.);
+            let cache = Cache {
+                pool: None,
+                k: Tensor::zeros((144, 1, d), DType::F16, &dev)?,
+                v: Tensor::from_vec(v, (144, 1, d), &dev)?.to_dtype(DType::F16)?,
+            };
+            let out = f.run(&cache, &q)?.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let diag: Vec<_> = out[128 - start].iter().map(|head| head[0]).collect();
+            eprintln!("tile={tile} dim={d} row=128 values={diag:?}");
+            for (i, row) in out.iter().enumerate() {
+                let expected = if start + i < 128 {
+                    0.
+                } else {
+                    1. / (start + i + 1) as f32
+                };
+                for head in row {
+                    if !head.iter().all(|x| (x - expected).abs() < 0.00001) {
+                        failures += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(failures, 0);
+    Ok(())
+}

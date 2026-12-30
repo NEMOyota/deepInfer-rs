@@ -35,6 +35,52 @@ pub enum Kernels {
     Reference,
     Scatter,
     Rotary,
+    /// Use larger FlashInfer query tiles on packed prefill batches.
+    Tiled(TileLimit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TileLimit {
+    Rows64,
+    Rows128,
+}
+
+impl Kernels {
+    #[cfg(feature = "flashinfer")]
+    fn rotary(self) -> bool {
+        matches!(self, Self::Rotary | Self::Tiled(_))
+    }
+
+    /// Average packed query length, as in FlashInfer's SM80+ FA2 scheduler.
+    /// A pure decode frame uses a fixed tile, including single-token GQA.
+    #[cfg(any(feature = "flashinfer", test))]
+    fn query_tile(self, tokens: usize, sequences: usize, group: usize) -> usize {
+        let Self::Tiled(limit) = self else {
+            return 16;
+        };
+        if tokens <= sequences || sequences == 0 {
+            return 16;
+        }
+        let packed = tokens.saturating_mul(group) / sequences;
+        match (packed, limit) {
+            (..=16, _) => 16,
+            (17..=64, _) | (_, TileLimit::Rows64) => 64,
+            _ => 128,
+        }
+    }
+}
+
+#[test]
+fn prefill_and_decode_tiles_are_shape_bounded() {
+    let wide = Kernels::Tiled(TileLimit::Rows128);
+    let small = Kernels::Tiled(TileLimit::Rows64);
+    assert_eq!(wide.query_tile(128, 128, 32), 16);
+    assert_eq!(wide.query_tile(32, 8, 4), 16);
+    assert_eq!(wide.query_tile(34, 8, 4), 64);
+    assert_eq!(wide.query_tile(128, 8, 4), 64);
+    assert_eq!(wide.query_tile(130, 8, 4), 128);
+    assert_eq!(small.query_tile(1024, 1, 7), 64);
+    assert_eq!(Kernels::Rotary.query_tile(1024, 1, 7), 16);
 }
 
 /// Precision of the vocabulary projection, independent of graph selection.
@@ -210,8 +256,7 @@ impl CandleBackend {
             {
                 candle_core::bail!("decode graphs require a dedicated single-stream CUDA context")
             }
-            if b.pending.is_some() || b.replay.is_some() || b.model.kernel_mode() != Kernels::Rotary
-            {
+            if b.pending.is_some() || b.replay.is_some() || !b.model.kernel_mode().rotary() {
                 candle_core::bail!("graphs need a fresh rotary backend")
             }
             b.replay = Some(replay::Replay::new(widths, b.slots.len())?);

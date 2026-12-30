@@ -6,14 +6,30 @@
 #include <cstdio>
 #include <exception>
 
-template<int D>
+// The v0.2.5 causal scheduler floors the end of each packed Q tile
+// before choosing how many KV tiles to visit. If the Q tile cuts a GQA
+// group, the last partial row can lose its diagonal. Use FlashInfer's
+// custom-mask hook on affected batches. This needs no dense mask tensor.
+using Standard = flashinfer::DefaultAttention<false, false, false, false>;
+struct CausalByIndex : Standard {
+  template <typename Params>
+  __device__ CausalByIndex(const Params& p, uint32_t batch, uint8_t* memory)
+      : Standard(p, batch, memory) {}
+
+  template <typename Params>
+  __device__ __forceinline__ bool LogitsMask(const Params&, uint32_t, uint32_t q_idx,
+                                              uint32_t kv_idx, uint32_t, uint32_t) const {
+    return kv_idx <= kv_len - qo_len + q_idx;
+  }
+};
+
+template<int D, int TILE_Q>
 static int paged(uint64_t q, uint64_t k, uint64_t v, uint64_t out,
-                           uint64_t metadata, int batch, int indices, int tiles,
+                           uint64_t metadata, int batch, int indices, int tiles, int explicit_causal,
                            int heads, int kv_heads, int page_size, cudaStream_t stream,
                            char* error, size_t capacity) noexcept {
   using namespace flashinfer;
   using Params = BatchPrefillPagedParams<half, half, half, int32_t>;
-  using Variant = DefaultAttention<false, false, false, false>;
   try {
     auto qo = reinterpret_cast<int32_t*>(metadata);
     auto kv = qo + batch + 1;
@@ -30,8 +46,11 @@ static int paged(uint64_t q, uint64_t k, uint64_t v, uint64_t out,
     p.kv_chunk_size_ptr = p.kv_tile_indices + tiles;
     p.o_indptr = qo;
     p.padded_batch_size = tiles;
-    auto status = BatchPrefillWithPagedKVCacheDispatched<16, D, D, PosEncodingMode::kNone,
-        false, MaskMode::kCausal, Variant>(p, static_cast<half*>(nullptr), nullptr, stream);
+    auto status = explicit_causal
+        ? BatchPrefillWithPagedKVCacheDispatched<TILE_Q, D, D, PosEncodingMode::kNone,
+              false, MaskMode::kCustom, CausalByIndex>(p, static_cast<half*>(nullptr), nullptr, stream)
+        : BatchPrefillWithPagedKVCacheDispatched<TILE_Q, D, D, PosEncodingMode::kNone,
+              false, MaskMode::kCausal, Standard>(p, static_cast<half*>(nullptr), nullptr, stream);
     if (status == cudaSuccess) return 0;
     std::snprintf(error, capacity, "%s", cudaGetErrorString(status));
   } catch (const std::exception& e) {
@@ -43,14 +62,22 @@ static int paged(uint64_t q, uint64_t k, uint64_t v, uint64_t out,
 }
 
 extern "C" int infer_paged(uint64_t q, uint64_t k, uint64_t v, uint64_t out,
-                           uint64_t metadata, int batch, int indices, int tiles,
-                           int heads, int kv_heads, int dim, int page_size,
+                           uint64_t metadata, int batch, int indices, int tiles, int explicit_causal,
+                           int tile_q, int heads, int kv_heads, int dim, int page_size,
                            cudaStream_t stream, char* error, size_t capacity) noexcept {
   if (dim != 64 && dim != 128) {
     std::snprintf(error, capacity, "unsupported attention dimension %d", dim);
     return 1;
   }
-  auto launch = dim == 64 ? paged<64> : paged<128>;
-  return launch(q, k, v, out, metadata, batch, indices, tiles, heads,
+  decltype(&paged<64, 16>) launch = nullptr;
+  switch (tile_q) {
+    case 16: launch = dim == 64 ? paged<64, 16> : paged<128, 16>; break;
+    case 64: launch = dim == 64 ? paged<64, 64> : paged<128, 64>; break;
+    case 128: launch = dim == 64 ? paged<64, 128> : paged<128, 128>; break;
+    default:
+      std::snprintf(error, capacity, "unsupported query tile %d", tile_q);
+      return 1;
+  }
+  return launch(q, k, v, out, metadata, batch, indices, tiles, explicit_causal, heads,
                 kv_heads, page_size, stream, error, capacity);
 }

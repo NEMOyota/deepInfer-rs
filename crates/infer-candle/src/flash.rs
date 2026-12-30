@@ -49,6 +49,8 @@ unsafe extern "C" {
         batch: i32,
         indices: i32,
         tiles: i32,
+        explicit_causal: i32,
+        tile_q: i32,
         heads: i32,
         kv_heads: i32,
         dim: i32,
@@ -64,6 +66,8 @@ pub(super) struct FlashPlan {
     batch: i32,
     indices: i32,
     tiles: i32,
+    explicit_causal: bool,
+    tile_q: i32,
     heads: i32,
     kv_heads: i32,
     page_size: i32,
@@ -78,6 +82,23 @@ impl FlashPlan {
         reserved: Option<usize>,
     ) -> Result<Self> {
         let to_i32 = |n: usize| i32::try_from(n).map_err(candle_core::Error::wrap);
+        let tile_q = kernels.query_tile(
+            plan.items.iter().map(|item| item.tokens.len()).sum(),
+            plan.items.len(),
+            heads / kv_heads,
+        );
+        let group = heads / kv_heads;
+        // A packed query row crossing a CTA boundary can lose its last
+        // visible key when the causal cutoff is rounded down. FA2 processes
+        // KV in multiples of 16, so an aligned prefix and <=16 GQA lanes
+        // cannot have a fractional row at such a cutoff. With more lanes
+        // always mask by index, even at graph capture and subsequent decode.
+        let explicit_causal = !tile_q.is_multiple_of(group)
+            && (group > 16
+                || plan
+                    .items
+                    .iter()
+                    .any(|i| i.tokens.len() > 1 && !i.start.is_multiple_of(16)));
         let mut qo = vec![0];
         let mut kv = vec![0];
         let mut last = Vec::new();
@@ -98,7 +119,7 @@ impl FlashPlan {
                 .len()
                 .checked_mul(heads / kv_heads)
                 .ok_or_else(|| candle_core::Error::Msg("packed queries overflow".into()))?;
-            for tile in 0..packed.div_ceil(16) {
+            for tile in 0..packed.div_ceil(tile_q) {
                 requests.push(to_i32(r)?);
                 tiles.push(to_i32(tile)?)
             }
@@ -137,6 +158,8 @@ impl FlashPlan {
             batch: to_i32(plan.items.len())?,
             indices: ni,
             tiles: nt,
+            explicit_causal,
+            tile_q: to_i32(tile_q)?,
             heads: to_i32(heads)?,
             kv_heads: to_i32(kv_heads)?,
             page_size: to_i32(plan.page_size)?,
@@ -192,6 +215,8 @@ impl FlashPlan {
                 self.batch,
                 self.indices,
                 self.tiles,
+                i32::from(self.explicit_causal),
+                self.tile_q,
                 self.heads,
                 self.kv_heads,
                 d as i32,

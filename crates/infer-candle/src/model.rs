@@ -306,7 +306,7 @@ impl Model {
             };
             let q = match attention {
                 #[cfg(feature = "flashinfer")]
-                crate::attention::AttentionPlan::Flash(f) if self.kernels == Kernels::Rotary => {
+                crate::attention::AttentionPlan::Flash(f) if self.kernels.rotary() => {
                     f.rotary(&layer.cache, [&q, &k, &v], [&cos, &sin])?
                 }
                 _ => {
