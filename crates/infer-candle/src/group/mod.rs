@@ -26,6 +26,16 @@ use wire::{Init, Response};
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
+/// Only partial sums from the row-parallel output and down projections
+/// use this precision. Input weights, KV storage and score projection do not change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Reduction {
+    #[default]
+    F16,
+    /// An explicit accuracy control that doubles the NCCL payload.
+    F32,
+}
+
 #[derive(Clone, Debug)]
 pub struct GroupConfig {
     pub worker: PathBuf,
@@ -35,6 +45,7 @@ pub struct GroupConfig {
     pub page_size: usize,
     pub kernels: Kernels,
     pub projection: crate::Projection,
+    pub reduction: Reduction,
     pub graphs: Vec<usize>,
     /// Opt in to expensive full-vocabulary transfers for numerical validation.
     pub collect_logits: bool,
@@ -227,6 +238,7 @@ impl GroupBackend {
                     page_size: cfg.page_size,
                     kernels: cfg.kernels,
                     projection: cfg.projection,
+                    reduction: cfg.reduction,
                     graphs: cfg.graphs.clone(),
                     collect_logits: cfg.collect_logits,
                 },

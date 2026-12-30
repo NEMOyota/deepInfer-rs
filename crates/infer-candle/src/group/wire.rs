@@ -21,6 +21,7 @@ pub(super) struct Init {
     pub page_size: usize,
     pub kernels: Kernels,
     pub projection: crate::Projection,
+    pub reduction: super::Reduction,
     pub graphs: Vec<usize>,
     pub collect_logits: bool,
 }

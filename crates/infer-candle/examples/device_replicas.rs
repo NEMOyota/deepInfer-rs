@@ -225,6 +225,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             page_size: size,
             kernels: Kernels::Rotary,
             projection: Default::default(),
+            reduction: Default::default(),
             graphs: vec![1, 2, 4, 8, 16, 32, 64, 128],
             collect_logits: false,
             timeout: Duration::from_secs(45),

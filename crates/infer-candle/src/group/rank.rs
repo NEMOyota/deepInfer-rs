@@ -51,6 +51,7 @@ fn run(socket: &mut UnixStream) -> Result<(), Box<dyn Error>> {
         Parallel {
             comm,
             projection: init.projection,
+            reduction: init.reduction,
             collect_logits: init.collect_logits,
         },
     )?;

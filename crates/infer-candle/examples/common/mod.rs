@@ -20,6 +20,11 @@ pub fn load(
         ),
         None => (None, backend),
     };
+    let (_wide, mode) = match mode.strip_prefix("sum32-") {
+        Some(mode) if width.is_some_and(|w| w >= 2) => (true, mode),
+        Some(_) => return Err("sum32 requires at least two ranks".into()),
+        None => (false, mode),
+    };
     let (projection, mode) = match mode.strip_suffix("-f32") {
         Some(mode) => (infer_candle::Projection::Float, mode),
         None => match mode.strip_suffix("-shard") {
@@ -57,7 +62,7 @@ pub fn load(
         }
         #[cfg(feature = "parallel")]
         {
-            use infer_candle::group::{GroupBackend, GroupConfig};
+            use infer_candle::group::{GroupBackend, GroupConfig, Reduction};
             let worker = std::env::var_os("INFER_WORKER")
                 .ok_or("set INFER_WORKER to the rank binary")?
                 .into();
@@ -69,6 +74,11 @@ pub fn load(
                 page_size: size,
                 kernels,
                 projection,
+                reduction: if _wide {
+                    Reduction::F32
+                } else {
+                    Reduction::F16
+                },
                 graphs,
                 collect_logits: _collect_logits,
                 timeout: std::time::Duration::from_secs(45),

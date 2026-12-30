@@ -78,6 +78,8 @@ pub(crate) struct Parallel {
     #[cfg(feature = "parallel")]
     pub collect_logits: bool,
     #[cfg(feature = "parallel")]
+    pub reduction: crate::group::Reduction,
+    #[cfg(feature = "parallel")]
     pub comm: Option<cudarc::nccl::Comm>,
 }
 
@@ -99,6 +101,11 @@ impl Parallel {
     pub fn reduce(&self, value: Tensor) -> Result<Tensor> {
         #[cfg(feature = "parallel")]
         if let Some(comm) = &self.comm {
+            if self.reduction == crate::group::Reduction::F32 {
+                let wide = value.to_dtype(candle_core::DType::F32)?;
+                wide.inplace_op1(&Sum(comm))?;
+                return wide.to_dtype(value.dtype());
+            }
             value.inplace_op1(&Sum(comm))?;
         }
         Ok(value)
@@ -151,14 +158,18 @@ impl candle_core::InplaceOp1 for Sum<'_> {
         {
             candle_core::bail!("NCCL requires a complete tensor on the rank stream")
         }
-        let values = storage.as_cuda_slice_mut::<half::f16>()?;
-        if values.len() != layout.shape().elem_count() {
-            candle_core::bail!("NCCL reduction over a view")
+        use candle_core::cuda_backend::CudaStorageSlice;
+        let n = layout.shape().elem_count();
+        let status = match &mut storage.slice {
+            CudaStorageSlice::F16(v) if v.len() == n => {
+                self.0.all_reduce_in_place(v, &ReduceOp::Sum)
+            }
+            CudaStorageSlice::F32(v) if v.len() == n => {
+                self.0.all_reduce_in_place(v, &ReduceOp::Sum)
+            }
+            _ => candle_core::bail!("NCCL needs a complete f16 or f32 tensor"),
         }
-        let status = self
-            .0
-            .all_reduce_in_place(values, &ReduceOp::Sum)
-            .map_err(|e| candle_core::Error::Msg(format!("ncclAllReduce: {:?}", e.0)))?;
+        .map_err(|e| candle_core::Error::Msg(format!("ncclAllReduce: {:?}", e.0)))?;
         if status != NcclStatus::Success {
             candle_core::bail!("unexpected nonblocking NCCL status")
         }
