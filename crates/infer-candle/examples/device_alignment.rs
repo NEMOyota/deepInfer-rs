@@ -1,6 +1,8 @@
 //! Independent diagnostic. Replay the baseline schedule, including the allocator's
 //! warmup history, force the same output IDs, and export logits only at selected rows.
 mod common;
+#[path = "common/dispatch.rs"]
+mod dispatch;
 #[path = "common/prompt.rs"]
 mod prompts;
 use infer_core::{
@@ -25,6 +27,7 @@ struct Window {
     prompts: Vec<usize>,
     tokens: Vec<Vec<u32>>,
     jobs: usize,
+    dispatch: Option<Vec<Vec<(usize, usize)>>>,
     decode: usize,
     #[serde(default)]
     reused: Vec<usize>,
@@ -235,36 +238,40 @@ fn schedule(
         {
             return Err("plan does not match baseline".into());
         }
-        engine.backend().tokens.replace(window.tokens.clone());
-        engine.clear_prefix();
-        for idx in 0..c.prompts.len() {
-            engine.enqueue(
-                Request {
-                    id: idx as u64,
-                    prompt: c.prompt(idx),
-                    max_new_tokens: c.decode,
-                    eos: None,
-                    deadline: None,
-                },
-                tick,
-            )?;
-        }
-        for _ in 0..=window.jobs {
-            tick += 1;
-            engine.step(tick);
-            engine.drain_events();
-        }
-        for id in 0..c.prompts.len() {
-            let seq = engine
-                .take_terminal(id as u64)
-                .ok_or("teacher did not finish")?;
-            assert_eq!(seq.state, RequestState::Terminal(FinishReason::Length));
-            assert_eq!(seq.output, window.tokens[id]);
-            if !window.reused.is_empty() {
-                assert_eq!(seq.progress.reused, window.reused[id]);
+        let mut steps = if let Some(rows) = &window.dispatch {
+            dispatch::restore(c, window, rows)?
+        } else {
+            engine.backend().tokens.replace(window.tokens.clone());
+            engine.clear_prefix();
+            for idx in 0..c.prompts.len() {
+                engine.enqueue(
+                    Request {
+                        id: idx as u64,
+                        prompt: c.prompt(idx),
+                        max_new_tokens: c.decode,
+                        eos: None,
+                        deadline: None,
+                    },
+                    tick,
+                )?;
             }
-        }
-        let mut steps = engine.backend().plans.take();
+            for _ in 0..=window.jobs {
+                tick += 1;
+                engine.step(tick);
+                engine.drain_events();
+            }
+            for id in 0..c.prompts.len() {
+                let seq = engine
+                    .take_terminal(id as u64)
+                    .ok_or("teacher did not finish")?;
+                assert_eq!(seq.state, RequestState::Terminal(FinishReason::Length));
+                assert_eq!(seq.output, window.tokens[id]);
+                if !window.reused.is_empty() {
+                    assert_eq!(seq.progress.reused, window.reused[id]);
+                }
+            }
+            engine.backend().plans.take()
+        };
         assert_eq!(steps.len(), window.jobs);
         if export && window.round == 1 {
             selected.extend(steps.into_iter().map(|p| (c.name.clone(), p)));
