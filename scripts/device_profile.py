@@ -1,0 +1,105 @@
+"""Summarize final steady decode from Nsight Systems SQLite exports.
+
+Each trace is an isolated homogeneous burst with a fixed output length. The
+tail of consecutive full-width D2H copies defines the decode intervals.
+Skip the first full-width receipt, which may contain the tail of prefill. Gaps measure all inactivity between adjacent D2H ends,
+including host preparation. CPU durations are never added to device time.
+"""
+import argparse
+import collections
+import csv
+import re
+import sqlite3
+from pathlib import Path
+
+
+def union(events, start, end):
+    busy = 0
+    pos = start
+    for left, right in sorted(events):
+        right = min(right, end)
+        busy += max(0, right - max(pos, left))
+        pos = max(pos, right)
+    return busy
+
+
+def summarize(path, tokens, details, timeline):
+    name = path.stem
+    n = int(re.search(r"-b(\d+)$", name)[1])
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    fences = []
+    for end, size in con.execute(
+        "SELECT end,bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE copyKind=2 "
+        "ORDER BY end DESC LIMIT ?", (tokens,)
+    ):
+        if size != n * 4:
+            break
+        fences.append(end)
+    if len(fences) < 2:
+        raise ValueError(f"{path}: no consecutive full-width greedy copies")
+    a, b = fences[-1], fences[0]
+    steps = len(fences) - 1
+    unit = steps * 1000
+    groups = {}
+    for typ, label in [("KERNEL", "shortName"), ("RUNTIME", "nameId")]:
+        records = con.execute(
+            f"SELECT start,end,s.value FROM CUPTI_ACTIVITY_KIND_{typ} k "
+            f"JOIN StringIds s ON k.{label}=s.id WHERE end>? AND start<? ORDER BY start",
+            (a, b),
+        ).fetchall()
+        groups[typ] = [(max(l, a), min(r, b)) for l, r, _ in records]
+        stats = collections.defaultdict(list)
+        for left, right, event in records:
+            stats[event].append(min(right,b) - max(left,a))
+            timeline.append(dict(trace=name, track=typ, event=event,
+                                 start_us=(max(left,a)-a)/1000, end_us=(min(right,b)-a)/1000))
+        for event, times in stats.items():
+            details.append(dict(trace=name, track=typ, name=event, count_step=len(times)/steps,
+                                us_step=round(sum(times)/unit, 3)))
+    h2d = d2h = 0
+    for kind in ["MEMCPY","MEMSET"]:
+        groups[kind] = []
+        for left, right, op, size in con.execute(
+            f"SELECT start,end,{'copyKind' if kind == 'MEMCPY' else '0'},bytes "
+            f"FROM CUPTI_ACTIVITY_KIND_{kind} WHERE end>? AND start<? ORDER BY start", (a,b)
+        ):
+            groups[kind].append((left,right))
+            timeline.append(dict(trace=name, track=kind, event=str(op),
+                                 start_us=(max(left,a)-a)/1000, end_us=(min(right,b)-a)/1000))
+            h2d += size if op == 1 else 0
+            d2h += size if op == 2 else 0
+    if d2h != steps * 4 * n:
+        raise ValueError(f"{path}: extra D2H activity in decode")
+    dev = union(groups["KERNEL"]+groups["MEMCPY"]+groups["MEMSET"], a, b)
+    kernels = union(groups["KERNEL"],a,b)
+    con.close()
+    return dict(trace=name,steps=steps,wall_us=round((b-a)/unit,3),
+                kernel_union_us=round(kernels/unit,3),device_gap_us=round((b-a-dev)/unit,3),
+                calls_step=len(groups["RUNTIME"])/steps,kernels_step=len(groups["KERNEL"])/steps,
+                h2d_bytes_step=h2d/steps,d2h_bytes_step=d2h/steps)
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--tokens", type=int, default=6)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--timeline", action="store_true")
+    parser.add_argument("traces", nargs="+", type=Path)
+    args=parser.parse_args()
+    if args.tokens < 2:
+        parser.error("need at least 2 tokens")
+    args.out.mkdir(parents=True,exist_ok=True)
+    details, timeline = [], []
+    rows = [summarize(p,args.tokens,details,timeline) for p in args.traces]
+    tables={"decode":rows, "events":details}
+    if args.timeline:
+        tables["timeline"] = timeline
+    for name, table in tables.items():
+        with (args.out / (name+".csv")).open("x") as f:
+            out = csv.DictWriter(f, fieldnames=list(table[0]), lineterminator="\n")
+            out.writeheader()
+            out.writerows(table)
+
+
+if __name__ == "__main__":
+    main()
