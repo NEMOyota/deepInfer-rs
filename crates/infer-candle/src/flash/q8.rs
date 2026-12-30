@@ -130,7 +130,13 @@ impl Module for Q8 {
         {
             candle_core::bail!("incompatible Q8 input")
         }
-        if m <= 64 {
+        // CTA indices are 32-bit, with at most 65,535 tiles in grid.y.
+        if m <= 32 * 65535
+            && m <= i32::MAX as usize / k.max(self.out)
+            && (m <= 32 || self.out.is_multiple_of(64))
+            && x.is_contiguous()
+            && x.layout().start_offset().is_multiple_of(8)
+        {
             self.dispatch(Some(x), m)
         } else {
             x.matmul(&self.dense()?.t()?)
@@ -146,7 +152,15 @@ mod tests {
     #[ignore = "requires SM80+"]
     fn q8_mma_handles_signed_extremes_distinct_scales_and_tails() -> Result<()> {
         let dev = Device::new_cuda(0)?;
-        for (n, k) in [(16, 32), (48, 96), (256, 1024), (128, 4096), (32, 12288)] {
+        for (n, k) in [
+            (16, 32),
+            (48, 96),
+            (256, 1024),
+            (128, 4096),
+            (32, 12288),
+            (2048, 256),
+            (1088, 96),
+        ] {
             let mut bytes = Vec::new();
             let mut dense = Vec::new();
             for b in 0..n * k / 32 {
@@ -166,7 +180,9 @@ mod tests {
             assert_eq!(matrix.dense()?.flatten_all()?.to_vec1::<f16>()?, dense);
             let weight =
                 Tensor::from_vec(dense, (n, k), &dev)?.to_dtype(candle_core::DType::F32)?;
-            for m in [1, 2, 5, 8, 9, 16, 25, 32, 33, 63, 64, 65, 128] {
+            for m in [
+                1, 2, 5, 8, 9, 16, 25, 32, 33, 63, 64, 65, 128, 129, 256, 257, 512,
+            ] {
                 let x = Tensor::from_vec(
                     (0..m * k)
                         .map(|i| f16::from_f32((((i * 71 + i / 163) % 89) as f32 - 44.) / 256.))
@@ -175,11 +191,11 @@ mod tests {
                     &dev,
                 )?;
                 let reference = x.to_dtype(candle_core::DType::F32)?.matmul(&weight.t()?)?;
-                // Exercise the kernel even above the dispatch threshold. For those
+                // Exercise the kernel even on dense fallback shapes. For those
                 // shapes also require bit equality with an ordinary dense F16 call.
                 let actual = x.apply(&matrix)?;
                 let fused = matrix.dispatch(Some(&x), m)?;
-                let expected = if m <= 64 {
+                let expected = if m <= 32 || n.is_multiple_of(64) {
                     fused.clone()
                 } else {
                     x.matmul(&weight.to_dtype(candle_core::DType::F16)?.t()?)?

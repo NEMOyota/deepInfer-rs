@@ -14,8 +14,8 @@ __device__ __forceinline__ uint2 load_bytes(const u16* src) {
   return make_uint2(src[0] | (u32(src[1]) << 16), src[2] | (u32(src[3]) << 16));
 }
 
-__global__ void pack(const u16* __restrict__ src, uint4* __restrict__ w,
-                     u16* __restrict__ scale, int nt, int kt) {
+__global__ void pack(const u16* __restrict__ src, uint4* __restrict__ w, u16* __restrict__ scale,
+                     int nt, int kt) {
   const int t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (t >= nt * kt) return;
   const int g = (threadIdx.x & 31) >> 2, lane = threadIdx.x & 3;
@@ -60,16 +60,16 @@ __global__ void unpack(const uint4* __restrict__ w, const half2* __restrict__ sc
 
 __device__ __forceinline__ void mma(float4& sum, uint2 a, uint2 b, u32 x, u32 y) {
   asm volatile(
-    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-    : "+f"(sum.x), "+f"(sum.y), "+f"(sum.z), "+f"(sum.w)
-    : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(x), "r"(y));
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(sum.x), "+f"(sum.y), "+f"(sum.z), "+f"(sum.w)
+      : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(x), "r"(y));
 }
 
-template<int Tiles,int Warps=8>
+template <int Tiles, int Warps = 8>
 __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ scale,
-                         const uint4* __restrict__ x, half* __restrict__ y,
-                         int tokens, int width, int kt) {
+                         const uint4* __restrict__ x, half* __restrict__ y, int tokens, int width,
+                         int kt) {
   const int lane = threadIdx.x & 31, g = lane >> 2;
   const int warp = threadIdx.x >> 5;
   const int m = blockIdx.y * 8 * Tiles;
@@ -77,25 +77,25 @@ __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ 
   float4 sum[Tiles] = {};
   for (int k = warp; k < kt; k += Warps) {
     const int t = blockIdx.x * kt + k;
-    const uint4 v = w[t*32 + lane];
-    const half2 d = scale[t*8 + g];
+    const uint4 v = w[t * 32 + lane];
+    const half2 d = scale[t * 8 + g];
     uint4 b[Tiles];
-    #pragma unroll
-    for (int j=0; j<Tiles; ++j) {
-      const int src_row = min(m + g + 8*j, tokens-1);
-      b[j] = x[(src_row*kt + k)*4 + (lane & 3)];
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+      const int src_row = min(m + g + 8 * j, tokens - 1);
+      b[j] = x[(src_row * kt + k) * 4 + (lane & 3)];
     }
-    const uint2 a0=expand4(v.x,d.x), a1=expand4(v.y,d.y);
-    const uint2 a2=expand4(v.z,d.x), a3=expand4(v.w,d.y);
-    #pragma unroll
-    for (int j=0; j<Tiles; ++j) {
+    const uint2 a0 = expand4(v.x, d.x), a1 = expand4(v.y, d.y);
+    const uint2 a2 = expand4(v.z, d.x), a3 = expand4(v.w, d.y);
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
       mma(sum[j], a0, a1, b[j].x, b[j].y);
       mma(sum[j], a2, a3, b[j].z, b[j].w);
     }
   }
   __shared__ float buf[Tiles][4][Warps][32];
-  #pragma unroll
-  for (int j=0; j<Tiles; ++j) {
+#pragma unroll
+  for (int j = 0; j < Tiles; ++j) {
     buf[j][0][warp][lane] = sum[j].x;
     buf[j][1][warp][lane] = sum[j].y;
     buf[j][2][warp][lane] = sum[j].z;
@@ -103,46 +103,172 @@ __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ 
   }
   __syncthreads();
   // Assign one thread per valid result. Half-warps write contiguous channels.
-  for (int off=threadIdx.x; off<128*Tiles; off+=32*Warps) {
-    const int r=off/16, c=off%16;
-    if (m+r<tokens) {
-      const int j=(c/8)*2 + r%2;
-      const int i=(c%8)*4 + (r%8)/2;
-      float total=0;
-      #pragma unroll
-      for(int p=0;p<Warps;++p) total+=buf[r/8][j][p][i];
-      y[(m+r)*width + n+c]=__float2half_rn(total);
+  for (int off = threadIdx.x; off < 128 * Tiles; off += 32 * Warps) {
+    const int r = off / 16, c = off % 16;
+    if (m + r < tokens) {
+      const int j = (c / 8) * 2 + r % 2;
+      const int i = (c % 8) * 4 + (r % 8) / 2;
+      float total = 0;
+#pragma unroll
+      for (int p = 0; p < Warps; ++p) total += buf[r / 8][j][p][i];
+      y[(m + r) * width + n + c] = __float2half_rn(total);
+    }
+  }
+}
+
+__device__ __forceinline__ void copy16(uint4* smem, const uint4* source) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+               :
+               : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))), "l"(source)
+               : "memory");
+}
+
+template <int Tiles, int Cols, int Parts, int Stages>
+__global__ void prefill_mm(const uint4* __restrict__ w, const half2* __restrict__ scale,
+                           const uint4* __restrict__ x, half* __restrict__ y, int tokens, int width,
+                           int kt) {
+  static_assert(Tiles % Cols == 0 && Stages >= 2);
+  constexpr int Warps = Cols * Parts;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2;
+  const int part = warp / Cols, c = warp % Cols;
+  const int m = blockIdx.y * Tiles * 8;
+  const int tile = blockIdx.x * Cols + c;
+  constexpr int S = Stages;
+  struct Loads {
+    uint4 weights[Warps][32];
+    uint4 scales[Warps][2];
+    uint4 act[Parts][Tiles][32];
+  };
+  __shared__ union {
+    Loads loads[S];
+    float partial[Parts == 1 ? 1 : Warps][Tiles][4][32];
+    half2 permute[Parts == 1 ? Warps : 1][Tiles][2][32];
+  } sm;
+  // One warp streams each 16x32 weight tile once. The Cols warps
+  // cooperate on the activation tile and read it back in 16-byte vectors.
+  auto fetch = [&](int pos, int stage) {
+    const int k = pos * Parts + part;
+    if (k < kt) {
+      Loads& l = sm.loads[stage];
+      const int t = tile * kt + k;
+      copy16(l.weights[warp] + lane, w + t * 32 + lane);
+      if (lane < 2)
+        copy16(l.scales[warp] + lane, reinterpret_cast<const uint4*>(scale) + t * 2 + lane);
+#pragma unroll
+      for (int i = 0; i < Tiles; i += Cols) {
+        const int j = i + c;
+        const int src = min(m + 8 * j + g, tokens - 1);
+        copy16(l.act[part][j] + lane, x + (src * kt + k) * 4 + (lane & 3));
+      }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+#pragma unroll
+  for (int i = 0; i < S - 1; i++) fetch(i, i);
+  float4 sum[Tiles] = {};
+  for (int pos = 0; pos < kt / Parts; pos++) {
+    asm volatile("cp.async.wait_group %0;" ::"n"(S - 2) : "memory");
+    __syncthreads();
+    fetch(pos + S - 1, (pos + S - 1) % S);
+    const Loads& l = sm.loads[pos % S];
+    const uint4 v = l.weights[warp][lane];
+    const half2 d = reinterpret_cast<const half2*>(l.scales[warp])[g];
+    const uint2 a0 = expand4(v.x, d.x), a1 = expand4(v.y, d.y);
+    const uint2 a2 = expand4(v.z, d.x), a3 = expand4(v.w, d.y);
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+      const uint4 b = l.act[part][j][lane];
+      mma(sum[j], a0, a1, b.x, b.y);
+      mma(sum[j], a2, a3, b.z, b.w);
+    }
+  }
+  // The ring is empty before we alias it as reduction storage.
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+  __syncthreads();
+  if constexpr (Parts == 1) {
+// No split-K reduction. Convert before the warp-local transpose.
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+      sm.permute[warp][j][0][lane] = __floats2half2_rn(sum[j].x, sum[j].y);
+      sm.permute[warp][j][1][lane] = __floats2half2_rn(sum[j].z, sum[j].w);
+    }
+
+    __syncwarp();
+    const int col = lane & 15;
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int row = m + 8 * j + 2 * u + (lane / 16);
+        half2 pair = sm.permute[warp][j][col / 8][(col % 8) * 4 + u];
+        if (row < tokens) y[row * width + tile * 16 + col] = lane / 16 ? pair.y : pair.x;
+      }
+    }
+  } else {
+// Accumulate all partial products in FP32 before rounding once.
+#pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+      sm.partial[warp][j][0][lane] = sum[j].x;
+      sm.partial[warp][j][1][lane] = sum[j].y;
+      sm.partial[warp][j][2][lane] = sum[j].z;
+      sm.partial[warp][j][3][lane] = sum[j].w;
+    }
+    __syncthreads();
+    for (int off = threadIdx.x; off < 128 * Tiles * Cols; off += Warps * 32) {
+      const int r = off / (16 * Cols), col = off % (16 * Cols);
+      if (m + r < tokens) {
+        const int j = ((col / 8) % 2) * 2 + r % 2;
+        const int i = (col % 8) * 4 + (r % 8) / 2;
+        float total = 0;
+#pragma unroll
+        for (int p = 0; p < Parts; ++p) total += sm.partial[col / 16 + p * Cols][r / 8][j][i];
+        y[(m + r) * width + blockIdx.x * 16 * Cols + col] = __float2half_rn(total);
+      }
     }
   }
 }
 
 const char* status() {
-  const auto s=cudaGetLastError();
-  return s==cudaSuccess? nullptr:cudaGetErrorString(s);
+  const auto s = cudaGetLastError();
+  return s == cudaSuccess ? nullptr : cudaGetErrorString(s);
 }
 }  // namespace
 
 extern "C" const char* infer_q8_pack(uint64_t raw, uint64_t dst, int n, int k,
                                      cudaStream_t stream) {
-  auto* scales=reinterpret_cast<u16*>(dst+size_t(n)*k);
-  pack<<<(n/16*(k/32)+7)/8,256,0,stream>>>(reinterpret_cast<const u16*>(raw),
-          reinterpret_cast<uint4*>(dst),scales,n/16,k/32);
+  auto* scales = reinterpret_cast<u16*>(dst + size_t(n) * k);
+  pack<<<(n / 16 * (k / 32) + 7) / 8, 256, 0, stream>>>(
+      reinterpret_cast<const u16*>(raw), reinterpret_cast<uint4*>(dst), scales, n / 16, k / 32);
   return status();
 }
 
-extern "C" const char* infer_q8_linear(uint64_t weights, uint64_t x, uint64_t dst,
-                                       int m, int n, int k, cudaStream_t stream) {
-  auto* w=reinterpret_cast<const uint4*>(weights);
-  auto* scales=reinterpret_cast<const half2*>(weights+size_t(n)*k);
+extern "C" const char* infer_q8_linear(uint64_t weights, uint64_t x, uint64_t dst, int m, int n,
+                                       int k, cudaStream_t stream) {
+  auto* w = reinterpret_cast<const uint4*>(weights);
+  auto* scales = reinterpret_cast<const half2*>(weights + size_t(n) * k);
   if (x == 0) {
-    unpack<<<(n/16*(k/32)+7)/8,256,0,stream>>>(
-      w,scales,reinterpret_cast<uint4*>(dst),n/16,k/32);
+    unpack<<<(n / 16 * (k / 32) + 7) / 8, 256, 0, stream>>>(
+        w, scales, reinterpret_cast<uint4*>(dst), n / 16, k / 32);
   } else {
-    auto* act=reinterpret_cast<const uint4*>(x);
-    auto* out=reinterpret_cast<half*>(dst);
-    if (m<=8) small_mm<1><<<n/16,256,0,stream>>>(w,scales,act,out,m,n,k/32);
-    else if (m<=16) small_mm<2><<<n/16,256,0,stream>>>(w,scales,act,out,m,n,k/32);
-    else small_mm<4><<<dim3(n/16,(m+31)/32),256,0,stream>>>(w,scales,act,out,m,n,k/32);
+    auto* act = reinterpret_cast<const uint4*>(x);
+    auto* out = reinterpret_cast<half*>(dst);
+    if (m <= 8)
+      small_mm<1><<<n / 16, 256, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    else if (m <= 16)
+      small_mm<2><<<n / 16, 256, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    else if (m <= 32 || n % 64 != 0) {
+      small_mm<4>
+          <<<dim3(n / 16, (m + 31) / 32), 256, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    } else if (n <= 1024 && k % 128 == 0 && m <= 256) {
+      prefill_mm<4, 2, 4, 2>
+          <<<dim3(n / 32, (m + 31) / 32), 256, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    } else if (m <= 128 || n <= 1024) {
+      prefill_mm<8, 4, 1, 4>
+          <<<dim3(n / 64, (m + 63) / 64), 128, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    } else {
+      prefill_mm<16, 4, 1, 4>
+          <<<dim3(n / 64, (m + 127) / 128), 128, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    }
   }
   return status();
 }
