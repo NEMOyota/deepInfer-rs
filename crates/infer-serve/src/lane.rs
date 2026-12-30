@@ -128,20 +128,31 @@ impl Generation {
     ) -> std::task::Poll<Option<Chunk>> {
         let item = self.rx.poll_recv(cx);
         if item.is_ready() {
-            self.owner.unpark();
+            self.wake_if_writable();
         }
         item
     }
     pub async fn recv(&mut self) -> Option<Chunk> {
         let c = self.rx.recv().await;
-        self.owner.unpark();
+        self.wake_if_writable();
         c
+    }
+
+    fn wake_if_writable(&self) {
+        // There is one receiver. Only the first read after a full channel
+        // can unblock the owner. A concurrent refill keeps the channel full
+        // and the next read will perform the wake instead.
+        if self.rx.capacity() == 1 {
+            self.owner.unpark();
+        }
     }
 }
 impl Drop for Generation {
     fn drop(&mut self) {
-        self.rx.close();
-        self.owner.unpark();
+        if !self.rx.is_closed() {
+            self.rx.close();
+            self.owner.unpark();
+        }
     }
 }
 
@@ -402,7 +413,8 @@ impl<B: Backend> Owner<B> {
         self.stats.polls += 1;
         self.pool.step(now);
         self.pool.drain_events().for_each(drop);
-        let mut progress = false;
+        let output_limit = self.pool.engines()[0].limits().output;
+        let mut retry = false;
         let pool = &mut self.pool;
         for (idx, (e, (jobs, since))) in pool.engines().iter().zip(&mut self.watchdogs).enumerate()
         {
@@ -448,22 +460,24 @@ impl<B: Backend> Owner<B> {
                         }),
                     });
                 }
-                progress = true;
+                retry = true;
                 return false;
             }
             if !s.output.is_empty() && !c.abandoned && !stalled {
+                // A new scheduling pass helps only when the just-completed
+                // step filled the output queue and the scheduler skipped it.
+                retry |= s.output.len() >= output_limit;
                 // Single sender. When the channel fills, the engine's own
                 // bounded output queue stops scheduling this sequence.
                 let _ = c.tx.try_send(Chunk {
                     ids: pool.drain_output(id),
                     end: None,
                 });
-                progress = true;
             }
             true
         });
         self.publish();
-        Ok(progress)
+        Ok(retry)
     }
 
     fn run(mut self) -> Result<(), String> {

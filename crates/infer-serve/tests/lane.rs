@@ -174,3 +174,67 @@ async fn unconsumed_response_cannot_hold_terminal_forever() {
     thread.shutdown().unwrap();
     assert_eq!(handle.stats().streams, 0);
 }
+
+/// A notification can arrive even before the submitting thread parks.
+struct Ready(Simulator);
+
+impl infer_core::Backend for Ready {
+    fn capabilities(&self) -> infer_core::Capabilities {
+        self.0.capabilities()
+    }
+    fn submit(&mut self, plan: &infer_core::BatchPlan, now: u64) -> infer_core::SubmitOutcome {
+        let result = self.0.submit(plan, now);
+        std::thread::current().unpark();
+        result
+    }
+    fn poll(&mut self, _: u64) -> Vec<infer_core::Completion> {
+        self.0.poll(u64::MAX)
+    }
+}
+
+#[tokio::test]
+async fn resume_only_after_a_full_channel_becomes_writable() {
+    use infer_serve::lane::Monitor;
+    for output in [1, 4] {
+        let limits = Limits {
+            output,
+            ..Default::default()
+        };
+        let pool = ReplicaSet::new(
+            vec![Ready(Simulator::default())],
+            limits,
+            Routing::RoundRobin,
+        )
+        .unwrap();
+        let monitor = Monitor {
+            attach: Some(|_| Ok(())),
+            counters: |_| Default::default(),
+        };
+        let opts = Options {
+            channel: 3,
+            ..Default::default()
+        };
+        let (handle, thread) = Broker::start_monitored(pool, opts, monitor).unwrap();
+        let mut s = handle.submit(vec![17, 7], 48, None).await.unwrap();
+        // The fourth token cannot be pushed to the client until we read.
+        timeout(Duration::from_secs(1), async {
+            while handle.stats().replicas[0].output < 3 + output as u64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.stats().replicas[0].output, 3 + output as u64);
+        let first = s.recv().await.unwrap();
+        assert_eq!(first.ids.len(), 1);
+        let (rest, end) = drain(s).await;
+        assert_eq!(end, FinishReason::Length);
+        assert_eq!(rest.len(), 47);
+        let stalled = handle.submit(vec![7], 32, None).await.unwrap();
+        drop(stalled);
+        let next = handle.submit(vec![7], 8, None).await.unwrap();
+        assert_eq!(drain(next).await.0.len(), 8);
+        thread.shutdown().unwrap();
+        assert_eq!(handle.stats().replicas[0].leased, 0);
+    }
+}
