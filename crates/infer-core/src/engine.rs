@@ -48,6 +48,9 @@ pub struct Limits {
     /// Max admission turns to wait for another request computing a shared prefix.
     /// Zero keeps ordinary independent admission.
     pub prefix_wait_steps: usize,
+    /// Minimum aggregate duplicate input tokens a cohort should avoid in
+    /// one chunk before deferring admission. Zero waits on any matching page.
+    pub prefix_min_saved: usize,
     pub events: usize,
     pub records: usize,
     pub namespace: String,
@@ -65,6 +68,7 @@ impl Default for Limits {
             chunk: 16,
             prefix_pages: 0,
             prefix_wait_steps: 0,
+            prefix_min_saved: 0,
             events: 1024,
             records: 256,
             namespace: "sim-v1".into(),
@@ -402,7 +406,7 @@ impl<B: Backend> Engine<B> {
         if slots == 0 {
             return;
         }
-        let mut writers = coalesce::PendingPages::new(&self.limits);
+        let mut writers = coalesce::PendingPages::new(self);
         if writers.enabled() {
             for seq in self.sequences.values() {
                 writers.register(seq)

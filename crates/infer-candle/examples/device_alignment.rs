@@ -53,6 +53,8 @@ struct Case {
     #[serde(default)]
     prefix_wait_steps: usize,
     #[serde(default)]
+    prefix_min_saved: usize,
+    #[serde(default)]
     private_prefix: Option<PrivatePrefix>,
 }
 impl Case {
@@ -197,6 +199,7 @@ fn schedule(
             0
         },
         prefix_wait_steps: first.prefix_wait_steps,
+        prefix_min_saved: first.prefix_min_saved,
         chunk: first.chunk,
         work_tokens: first.budget,
         output: config.iter().map(|c| c.decode).max().unwrap(),
@@ -220,6 +223,7 @@ fn schedule(
             || c.chunk != first.chunk
             || c.budget != first.budget
             || c.prefix_wait_steps != first.prefix_wait_steps
+            || c.prefix_min_saved != first.prefix_min_saved
             || (c.shared > 0
                 && (c.families.len() != c.prompts.len()
                     || c.prompts.iter().any(|&n| n <= c.shared)))

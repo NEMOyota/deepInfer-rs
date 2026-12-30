@@ -240,3 +240,95 @@ fn a_waiting_reader_keeps_the_next_admission_slot() {
     let r = run(&mut e, 2, 3);
     assert_eq!(r[1].prefix_waits, 1);
 }
+
+#[test]
+fn admission_uses_aggregate_duplicate_tokens_not_global_queue_length() {
+    for (matching, len, floor, expected) in [
+        (2, 5, 8, false),
+        (2, 9, 8, true),
+        (3, 5, 8, true),
+        (3, 5, 9, false),
+        (5, 5, 16, true),
+        (5, 5, 17, false),
+        (5, 5, usize::MAX, false),
+    ] {
+        let l = Limits {
+            prefix_min_saved: floor,
+            chunk: 16,
+            work_tokens: 128,
+            ..limits(4)
+        };
+        let mut e = Engine::with_limits(Simulator::default(), l);
+        for id in 0..8 {
+            let mut req = request(id, len);
+            if id >= matching {
+                req.prompt[0] = 100 + id as u32;
+            }
+            e.enqueue(req, 0).unwrap();
+        }
+        let out = run(&mut e, 0, 8);
+        for (i, s) in out.iter().enumerate() {
+            let hit = expected && i > 0 && i < matching as usize;
+            assert_eq!(
+                s.progress.reused,
+                if hit { len - 1 } else { 0 },
+                "group {matching} floor {floor} #{i}"
+            );
+            assert_eq!(s.prefix_waits, usize::from(hit));
+        }
+    }
+}
+
+#[test]
+fn savings_ignore_resident_tokens_and_preserve_independent_families() {
+    let l = Limits {
+        prefix_min_saved: 8,
+        chunk: 16,
+        work_tokens: 128,
+        ..limits(3)
+    };
+    let mut e = Engine::with_limits(Simulator::default(), l);
+    e.enqueue(request(9, 9), 0).unwrap();
+    for t in 0..8 {
+        e.step(t);
+    }
+    assert_eq!(e.take_terminal(9).unwrap().progress.generated, 3);
+    for id in 0..6 {
+        let mut r = request(id, 13);
+        if id >= 2 {
+            r.prompt[0] = 42;
+            r.prompt[4] = (id % 2) as u32;
+        }
+        e.enqueue(r, 8).unwrap();
+    }
+    let result = run(&mut e, 8, 6);
+    // First two only save one *new* page, so should not wait. Four
+    // remaining requests share a new page, then branch into pairs.
+    assert_eq!(result[1].progress.reused, 8);
+    assert_eq!(result[1].prefix_waits, 0);
+    assert_eq!(result[2].prefix_waits, 0);
+    assert_eq!(result[3].progress.reused, 4);
+    assert_eq!(result[4].progress.reused, 12);
+    assert_eq!(result[5].progress.reused, 12);
+}
+
+#[test]
+fn aggregate_credit_cannot_override_page_boundaries_or_wait_deadlines() {
+    for (min, chunk, steps) in [(8, 7, 4), (8, 8, 1), (12, 12, 2), (1, 4, 3)] {
+        let l = Limits {
+            prefix_min_saved: min,
+            chunk,
+            ..limits(steps)
+        };
+        let mut e = Engine::with_limits(Simulator::default(), l);
+        let mut reference = Engine::with_limits(Simulator::default(), limits(0));
+        for id in 0..2 {
+            e.enqueue(request(id, 25), 0).unwrap();
+            reference.enqueue(request(id, 25), 0).unwrap();
+        }
+        let results = run(&mut e, 0, 2);
+        let control = run(&mut reference, 0, 2);
+        assert_eq!(results[1].prefix_waits, if chunk < min { 0 } else { steps });
+        assert_eq!(results[1].output, control[1].output);
+    }
+}

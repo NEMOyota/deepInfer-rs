@@ -46,9 +46,11 @@ def prepare(path, runs, case):
         ]
         (mode,) = {x["backend"] for x in windows}
         assert "-dp1-" in mode
+        wait, _, savings = mode.split("-wait")[-1].partition("x")
         spec.update(
             probes=[[i, 0] for i in range(len(spec["prompts"]))],
-            prefix_wait_steps=int(mode.split("-wait")[-1]),
+            prefix_wait_steps=int(wait),
+            prefix_min_saved=int(savings or 0),
         )
         if label in ("fragment", "prompt"):
             spec["private_prefix"] = label

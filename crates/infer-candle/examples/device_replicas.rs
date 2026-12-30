@@ -187,7 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, weights, tp, dp, plan, repeats, policies, extra @ ..] = args.as_slice() else {
         return Err(
-            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive [rotary|tile64|q8|q8all [PREFIX_WAIT_STEPS]]"
+            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive [rotary|tile64|q8|q8all [PREFIX_WAIT_STEPS[xMIN_SAVED]]]"
                 .into(),
         );
     };
@@ -220,10 +220,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     if pages == 0 || cases.iter().any(|c| c.pages.unwrap_or(2048) != pages) {
         return Err("choose a common nonzero KV capacity".into());
     }
-    let (mode, prefix_wait_steps) = match extra {
-        [] => ("rotary", 0),
-        [x] => (x.as_str(), 0),
-        [x, w] => (x.as_str(), w.parse::<usize>()?),
+    let (mode, prefix_wait_steps, prefix_min_saved) = match extra {
+        [] => ("rotary", 0, 0),
+        [x] => (x.as_str(), 0, 0),
+        [x, w] => {
+            let (wait, credit) = w.split_once('x').unwrap_or((w, "0"));
+            (x.as_str(), wait.parse::<usize>()?, credit.parse::<usize>()?)
+        }
         _ => return Err("expected a kernel and optional prefix wait limit".into()),
     };
     let kernels = match mode {
@@ -275,6 +278,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         output: cases.iter().map(|c| c.decode).max().unwrap(),
         events: 8192,
         prefix_wait_steps,
+        prefix_min_saved,
         prefix_pages: if cases.iter().any(|c| c.shared > 0) {
             pages / 2
         } else {
@@ -302,7 +306,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 format!("tp{tp}-dp{dp}-{mode}-{label}")
             };
             let mode = if extra.len() == 2 {
-                format!("{mode}-wait{prefix_wait_steps}")
+                format!("{mode}-wait{}", extra[1])
             } else {
                 mode
             };
