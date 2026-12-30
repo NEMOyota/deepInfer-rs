@@ -4,9 +4,10 @@ edition.workspace = true
 version.workspace = true
 
 [features]
-cuda = ["dep:cudarc"]
+cuda = ["dep:cudarc", "dep:infer-q8"]
 
 [dependencies]
+infer-q8 = { path = "../infer-q8", optional = true, features = ["cuda"] }
 candle-core = "=0.11.1"
 cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["driver", "std", "dynamic-linking", "cuda-version-from-build-system", "f16","nccl-02027"] }
 half = "2"

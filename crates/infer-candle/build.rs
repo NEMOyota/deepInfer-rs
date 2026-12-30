@@ -2,7 +2,6 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=native/paged.cu");
     println!("cargo:rerun-if-changed=native/packed.cu");
-    println!("cargo:rerun-if-changed=native/q8.cu");
     for key in ["FLASHINFER_ROOT", "CUDA_HOME", "CUDA_COMPUTE_CAP"] {
         println!("cargo:rerun-if-env-changed={key}")
     }
@@ -42,7 +41,7 @@ fn main() {
             .arg(root.join("include"))
             .arg("-I")
             .arg(root.join("3rdparty/cutlass/include"))
-            .args(["native/paged.cu", "native/packed.cu", "native/q8.cu"])
+            .args(["native/paged.cu", "native/packed.cu"])
             .arg("-o")
             .arg(lib)
             .status()

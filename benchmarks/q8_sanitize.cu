@@ -1,4 +1,4 @@
-// Link with crates/infer-candle/native/q8.cu and run under compute-sanitizer.
+// Link with crates/infer-q8/native/q8.cu and run under compute-sanitizer.
 // Memory and synchronization checks only. The Rust tests check actual values.
 #include <initializer_list>
 #include <cuda_runtime.h>

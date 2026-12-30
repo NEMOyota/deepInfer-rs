@@ -88,7 +88,7 @@ python3 scripts/compare_logits.py "$RUN/teacher" torch-float32 tp2 --csv "$RUN/s
 # 负值、分块缩放、尾部遮罩、跨批宽投影和独立 CUDA 检查。
 cargo test --release --locked -p infer-candle --features parallel --lib q8_mma -- --ignored
 nvcc -std=c++17 -lineinfo -arch=sm_86 -O3 benchmarks/q8_sanitize.cu \
-  crates/infer-candle/native/q8.cu -o "$RUN/q8-sanitize"
+  crates/infer-q8/native/q8.cu -o "$RUN/q8-sanitize"
 for tool in memcheck synccheck racecheck; do
   compute-sanitizer --error-exitcode 91 --tool "$tool" "$RUN/q8-sanitize"
 done

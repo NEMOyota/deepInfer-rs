@@ -5,10 +5,11 @@ version.workspace = true
 
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
-flashinfer = ["cuda"]
+flashinfer = ["cuda", "dep:infer-q8"]
 parallel = ["flashinfer", "dep:cudarc", "dep:libc", "infer-core/wire"]
 
 [dependencies]
+infer-q8 = { path = "../infer-q8", optional = true, features = ["cuda"] }
 candle-core = "=0.11.1"
 candle-nn = "=0.11.1"
 infer-core = { path = "../infer-core" }

@@ -3,36 +3,7 @@
 use super::*;
 use candle_core::{CudaStorage, Device, Module, op::BackpropOp};
 
-unsafe extern "C" {
-    fn infer_q8_pack(raw: u64, dst: u64, n: i32, k: i32, stream: *mut c_void) -> *const c_char;
-    fn infer_q8_gather(
-        w: u64,
-        input: u64,
-        dst: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> *const c_char;
-    fn infer_q8_project(
-        w: u64,
-        input: u64,
-        dst: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> *const c_char;
-    fn infer_q8_linear(
-        w: u64,
-        x: u64,
-        dst: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        stream: *mut c_void,
-    ) -> *const c_char;
-}
+use infer_q8::{infer_q8_gather, infer_q8_linear, infer_q8_pack, infer_q8_project};
 
 fn status(error: *const c_char) -> Result<()> {
     if !error.is_null() {

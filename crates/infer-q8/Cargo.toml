@@ -1,0 +1,7 @@
+[package]
+name = "infer-q8"
+edition.workspace = true
+version.workspace = true
+
+[features]
+cuda = []

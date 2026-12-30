@@ -897,6 +897,7 @@ dependencies = [
  "cudarc",
  "half",
  "infer-core",
+ "infer-q8",
  "libc",
  "safetensors",
  "serde",
@@ -937,9 +938,14 @@ dependencies = [
  "candle-core",
  "cudarc",
  "half",
+ "infer-q8",
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "infer-q8"
+version = "0.1.0"
 
 [[package]]
 name = "infer-serve"

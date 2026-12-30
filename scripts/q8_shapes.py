@@ -1,6 +1,6 @@
 """Isolate CUDA device time for GGUF linears. No profiling in engine windows.
 
-Compile native/q8.cu as a shared library with -arch=sm_86 -O3 -Xcompiler -fPIC.
+Compile crates/infer-q8/native/q8.cu as a shared library with -arch=sm_86 -O3 -Xcompiler -fPIC.
 Dense and weight-only calls read the same FP16 values. Measure unpack separately.
 """
 
