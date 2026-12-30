@@ -26,7 +26,16 @@ struct Window {
     tokens: Vec<Vec<u32>>,
     jobs: usize,
     decode: usize,
+    #[serde(default)]
+    reused: Vec<usize>,
 }
+#[derive(Deserialize, Copy, Clone)]
+#[serde(rename_all = "lowercase")]
+enum PrivatePrefix {
+    Fragment,
+    Prompt,
+}
+
 #[derive(Deserialize)]
 struct Case {
     pages: Option<usize>,
@@ -37,6 +46,98 @@ struct Case {
     decode: usize,
     #[serde(default)]
     probes: Vec<(u64, usize)>,
+    #[serde(default)]
+    shared: usize,
+    #[serde(default)]
+    families: Vec<usize>,
+    #[serde(default)]
+    prefix_wait_steps: usize,
+    #[serde(default)]
+    private_prefix: Option<PrivatePrefix>,
+}
+impl Case {
+    fn prompt(&self, idx: usize) -> Vec<u32> {
+        let mut prefix = if self.shared > 0 {
+            prompts::prompt(10_000 + self.families[idx], self.shared)
+        } else {
+            vec![]
+        };
+        prefix.extend(prompts::prompt(idx, self.prompts[idx] - self.shared));
+        prefix
+    }
+
+    // Separate sharing from shape effects. Recompute each hit into disjoint
+    // scratch pages, then replay the original suffix batches unchanged.
+    fn privatize(
+        &self,
+        steps: &mut Vec<BatchPlan>,
+        mode: PrivatePrefix,
+    ) -> Result<(), Box<dyn Error>> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let cap = self.pages.unwrap_or(2048);
+        let mut free: BTreeSet<usize> = (0..cap).collect();
+        for step in steps.iter() {
+            for item in &step.items {
+                for page in &item.pages {
+                    free.remove(&page.slot);
+                }
+            }
+        }
+        let mut private = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut writes = vec![];
+        for step in steps.iter_mut() {
+            let size = step.page_size;
+            for item in &mut step.items {
+                let pages = private.entry(item.id).or_insert_with(Vec::new);
+                if seen.insert(item.id)
+                    && item.start > 0
+                    && item.phase == infer_core::Phase::Prefill
+                    && item.generated == 0
+                {
+                    // Only the first appearance of an ID qualifies. No cached
+                    // page can be partial, or be overwritten by the suffix.
+                    if !item.start.is_multiple_of(size) || item.start > self.shared {
+                        return Err("not a whole shared prefix".into());
+                    }
+                    let mut tokens = self.prompt(item.id as usize);
+                    if let PrivatePrefix::Fragment = mode {
+                        tokens.truncate(item.start);
+                    }
+                    let mut scratch = vec![];
+                    for _ in 0..tokens.len().div_ceil(size) {
+                        scratch.push(infer_core::PageHandle {
+                            slot: free.pop_last().ok_or("not enough scratch pages")?,
+                            generation: 1,
+                        });
+                    }
+                    // The suffix may change the kernel tile geometry. Its KV
+                    // stays in scratch space and is never visible to replay.
+                    pages.extend_from_slice(&scratch[..item.start / size]);
+                    let mut prefill = item.clone();
+                    prefill.tokens = tokens;
+                    prefill.start = 0;
+                    prefill.pages = scratch;
+                    prefill.sample = false;
+                    writes.push(BatchPlan {
+                        job: 0,
+                        page_size: size,
+                        items: vec![prefill],
+                    });
+                }
+                if item.start < pages.len() * size {
+                    return Err("would overwrite private KV".into());
+                }
+                item.pages[..pages.len()].copy_from_slice(pages);
+            }
+        }
+        if writes.is_empty() {
+            return Err("no shared pages to replace".into());
+        }
+        writes.append(steps);
+        *steps = writes;
+        Ok(())
+    }
 }
 
 struct Teacher {
@@ -90,6 +191,12 @@ fn schedule(
         active: 128,
         queue: 128,
         events: 4096,
+        prefix_pages: if config.iter().any(|c| c.shared > 0) {
+            first.pages.unwrap_or(2048) / 2
+        } else {
+            0
+        },
+        prefix_wait_steps: first.prefix_wait_steps,
         chunk: first.chunk,
         work_tokens: first.budget,
         output: config.iter().map(|c| c.decode).max().unwrap(),
@@ -112,6 +219,11 @@ fn schedule(
             || c.pages.unwrap_or(2048) != window.pages.unwrap_or(2048)
             || c.chunk != first.chunk
             || c.budget != first.budget
+            || c.prefix_wait_steps != first.prefix_wait_steps
+            || (c.shared > 0
+                && (c.families.len() != c.prompts.len()
+                    || c.prompts.iter().any(|&n| n <= c.shared)))
+            || (!window.reused.is_empty() && window.reused.len() != c.prompts.len())
             || c.prompts != window.prompts
             || c.decode != window.decode
             || window.tokens.len() != c.prompts.len()
@@ -120,11 +232,12 @@ fn schedule(
             return Err("plan does not match baseline".into());
         }
         engine.backend().tokens.replace(window.tokens.clone());
-        for (idx, &len) in c.prompts.iter().enumerate() {
+        engine.clear_prefix();
+        for idx in 0..c.prompts.len() {
             engine.enqueue(
                 Request {
                     id: idx as u64,
-                    prompt: prompts::prompt(idx, len),
+                    prompt: c.prompt(idx),
                     max_new_tokens: c.decode,
                     eos: None,
                     deadline: None,
@@ -143,6 +256,9 @@ fn schedule(
                 .ok_or("teacher did not finish")?;
             assert_eq!(seq.state, RequestState::Terminal(FinishReason::Length));
             assert_eq!(seq.output, window.tokens[id]);
+            if !window.reused.is_empty() {
+                assert_eq!(seq.progress.reused, window.reused[id]);
+            }
         }
         let mut steps = engine.backend().plans.take();
         assert_eq!(steps.len(), window.jobs);
@@ -162,6 +278,9 @@ fn schedule(
             })
             .ok_or("missing probe")?;
         steps.truncate(end + 1);
+        if let Some(mode) = c.private_prefix {
+            c.privatize(&mut steps, mode)?;
+        }
         selected.extend(steps.into_iter().map(|p| (c.name.clone(), p)));
     }
     Ok(selected)
@@ -202,7 +321,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut file = BufWriter::new(File::create_new(format!("{prefix}.f32"))?);
     let mut log = BufWriter::new(File::create_new(format!("{prefix}.jsonl"))?);
     let mut probes = 0;
-    for (name, p) in steps {
+    for (idx, (name, mut p)) in steps.into_iter().enumerate() {
+        p.job = idx as u64 + 1;
         let c = config.iter().find(|c| c.name == name).unwrap();
         let status = model.submit(&p, p.job);
         if !matches!(status, SubmitOutcome::Accepted) {

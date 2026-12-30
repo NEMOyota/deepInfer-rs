@@ -24,7 +24,11 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("trace", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--plan", type=Path, help="Shared prefix family definitions")
     args = parser.parse_args()
+    cases = (
+        {c["name"]: c for c in json.loads(args.plan.read_text())} if args.plan else {}
+    )
     history = {
         x["case"]: x
         for x in map(json.loads, args.baseline.read_text().splitlines())
@@ -68,7 +72,12 @@ def main():
                 if probe is None:
                     continue
                 assert n == probe[0]
-                ids = prompt(i, x["prompts"][i]) + x["tokens"][i][:j]
+                case = cases.get(step["case"], {})
+                shared = case.get("shared", 0)
+                if any(x.get("reused", [])) and not shared:
+                    raise ValueError("--plan required to reconstruct shared prompts")
+                pre = prompt(10000 + case["families"][i], shared) if shared else []
+                ids = pre + prompt(i, x["prompts"][i] - shared) + x["tokens"][i][:j]
                 logits = predict(ids)
                 assert len(logits) == probe[1] and logits.isfinite().all()
                 print(step["case"], i, j, len(ids), logits.topk(2))
