@@ -26,18 +26,20 @@ impl<'r> Stage<'r> {
         max_chunk: usize,
         vocab: usize,
     ) -> Result<Self> {
-        let l = Loader {
+        let mut staging = staging::Staging::new(r)?;
+        let mut l = Loader {
+            staging: &mut staging,
             rank: r,
             db,
             prefix: String::new(),
         };
         let start = range.start == 0;
         let end = range.end == LAYERS;
-        let input = start.then(|| Input::load(&l, vocab)).transpose()?;
+        let input = start.then(|| Input::load(&mut l, vocab)).transpose()?;
         let layers = range
-            .map(|i| Layer::load(r, db, i))
+            .map(|i| Layer::load(r, db, i, l.staging))
             .collect::<Result<Vec<_>>>()?;
-        let head = end.then(|| Head::load(&l, vocab)).transpose()?;
+        let head = end.then(|| Head::load(&mut l, vocab)).transpose()?;
         let scratch = Scratch::new(r, max_chunk, vocab)?;
         r.synchronize()?;
         Ok(Self {

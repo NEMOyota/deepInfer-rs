@@ -148,6 +148,7 @@ impl Matrix {
 
 pub(super) struct Loader<'a> {
     pub rank: &'a Rank,
+    pub staging: &'a mut staging::Staging,
     pub db: &'a Checkpoint,
     pub prefix: String,
 }
@@ -205,21 +206,22 @@ impl Loader<'_> {
         }
         Buffer::new(self.rank, &values)
     }
-    pub(super) fn matrix(&self, key: &str, n: usize, k: usize) -> Result<Matrix> {
+    pub(super) fn matrix(&mut self, key: &str, n: usize, k: usize) -> Result<Matrix> {
         self.stack(&[(key, n)], k)
     }
-    pub(super) fn stack(&self, keys: &[(&str, usize)], k: usize) -> Result<Matrix> {
+    pub(super) fn stack(&mut self, keys: &[(&str, usize)], k: usize) -> Result<Matrix> {
         let n: usize = keys.iter().map(|x| x.1).sum();
-        let mut raw = Vec::new();
-        for &(key, height) in keys {
-            let src = self.bytes(key, GgmlDType::Q8_0, &[height, k])?;
-            if raw.is_empty() {
-                raw = src
-            } else {
-                raw.extend_from_slice(&src);
-            }
-        }
-        let temp = Buffer::new(self.rank, &raw)?;
+        let weights = keys
+            .iter()
+            .map(|&(key, height)| {
+                self.db.expect(
+                    &format!("{}{key}", self.prefix),
+                    GgmlDType::Q8_0,
+                    &[height, k],
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let temp = Buffer::from(self.staging.upload(self.rank, &weights)?, self.rank);
         let data = Buffer::zeros(self.rank, n.next_multiple_of(16) * k / 32 * 34)?;
         // SAFETY: exact GGUF dimensions, new disjoint allocations, and the
         // physical destination includes the masked rows.

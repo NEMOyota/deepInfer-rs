@@ -53,7 +53,7 @@ struct Mix {
     stride: i32,
 }
 impl Mix {
-    fn load(l: &Loader<'_>, tag: &str, inject: bool) -> Result<Self> {
+    fn load(l: &mut Loader<'_>, tag: &str, inject: bool) -> Result<Self> {
         let (suffix, channels) = if inject {
             ("down_inject", 260)
         } else {
@@ -102,7 +102,7 @@ pub(super) struct Input {
     embedding: Matrix,
 }
 impl Input {
-    pub(super) fn load(l: &Loader<'_>, vocab: usize) -> Result<Self> {
+    pub(super) fn load(l: &mut Loader<'_>, vocab: usize) -> Result<Self> {
         Ok(Self {
             embedding: l.matrix("token_embd.weight", vocab, HIDDEN)?,
         })
@@ -118,7 +118,7 @@ pub(super) struct Head {
     lm: Matrix,
 }
 impl Head {
-    pub(super) fn load(l: &Loader<'_>, vocab: usize) -> Result<Self> {
+    pub(super) fn load(l: &mut Loader<'_>, vocab: usize) -> Result<Self> {
         Ok(Self {
             mix: Mix::load(l, "output_hc", false)?,
             lm: l.matrix("output.weight", vocab, HIDDEN)?,
@@ -138,7 +138,7 @@ struct Lookup {
     tail: Buffer<f32>,
 }
 impl Lookup {
-    fn load(l: &Loader<'_>) -> Result<Self> {
+    fn load(l: &mut Loader<'_>) -> Result<Self> {
         Ok(Self {
             kv: l.dense(
                 &[
@@ -201,7 +201,7 @@ enum Attention {
     Causal(Box<Causal>),
 }
 impl Attention {
-    fn load(l: &Loader<'_>, i: usize) -> Result<Self> {
+    fn load(l: &mut Loader<'_>, i: usize) -> Result<Self> {
         if i % 4 == 3 {
             Ok(Self::Causal(Box::new(Causal {
                 qkv: l.stack(
@@ -315,8 +315,14 @@ pub(super) struct Layer<'r> {
     down: Matrix,
 }
 impl<'r> Layer<'r> {
-    pub(super) fn load(r: &'r Rank, db: &Checkpoint, i: usize) -> Result<Self> {
-        let l = Loader {
+    pub(super) fn load(
+        r: &'r Rank,
+        db: &Checkpoint,
+        i: usize,
+        staging: &mut staging::Staging,
+    ) -> Result<Self> {
+        let mut l = Loader {
+            staging,
             rank: r,
             db,
             prefix: format!("blk.{i}."),
@@ -329,11 +335,11 @@ impl<'r> Layer<'r> {
         Ok(Self {
             #[cfg(feature = "snapshots")]
             number: i,
-            lookup: (i == 1).then(|| Lookup::load(&l)).transpose()?,
-            input: Mix::load(&l, "hc_attn", true)?,
-            attention: Attention::load(&l, i)?,
+            lookup: (i == 1).then(|| Lookup::load(&mut l)).transpose()?,
+            input: Mix::load(&mut l, "hc_attn", true)?,
+            attention: Attention::load(&mut l, i)?,
             projection: l.matrix(proj, 2048, 4096)?,
-            post: Mix::load(&l, "hc_ffn", true)?,
+            post: Mix::load(&mut l, "hc_ffn", true)?,
             router: l.dense(
                 &[
                     ("ffn_gate_inp.weight", &[256, 2048]),
@@ -341,7 +347,7 @@ impl<'r> Layer<'r> {
                 ],
                 GgmlDType::F32,
             )?,
-            experts: Experts::load(r, db, i)?,
+            experts: Experts::load_with_staging(r, db, i, l.staging)?,
             pair: l.stack(
                 &[("ffn_gate_shexp.weight", 512), ("ffn_up_shexp.weight", 512)],
                 2048,

@@ -79,6 +79,14 @@ fn product(dims: &[usize]) -> Result<usize> {
 
 impl<'r> Experts<'r> {
     pub fn load(rank: &'r Rank, checkpoint: &Checkpoint, layer: usize) -> Result<Self> {
+        Self::load_with_staging(rank, checkpoint, layer, &mut staging::Staging::default())
+    }
+    pub(super) fn load_with_staging(
+        rank: &'r Rank,
+        checkpoint: &Checkpoint,
+        layer: usize,
+        upload: &mut staging::Staging,
+    ) -> Result<Self> {
         let part = &rank.part;
         let s = part.shape();
         let e = part.experts().len();
@@ -87,16 +95,16 @@ impl<'r> Experts<'r> {
         product(&[s.experts, s.hidden, s.intermediate])?;
         let elems = product(&[e, s.hidden, local])?;
         let stream = &rank.stream;
-        let load = |projection| -> Result<CudaSlice<u32>> {
-            let raw = checkpoint.experts(layer, projection, part)?;
+        let mut load = |projection| -> Result<CudaSlice<u32>> {
+            let raw = checkpoint.expert_view(layer, projection, part)?;
             let (n, k, src_n, src_k, row, col) = match projection {
                 Projection::Down => (s.hidden, local, s.hidden, s.intermediate, 0, start),
                 _ => (local, s.hidden, s.intermediate, s.hidden, start, 0),
             };
-            if raw.len() != e * src_n * src_k / 256 * 210 {
+            if raw.bytes() != e * src_n * src_k / 256 * 210 {
                 candle_core::bail!("bad Q6_K input length")
             }
-            let raw = stream.clone_htod(&raw).map_err(Error::wrap)?;
+            let raw = upload.upload(rank, &[&raw])?;
             let mut packed = stream.alloc_zeros(elems / 32 * 7).map_err(Error::wrap)?;
             {
                 let (r, _read) = raw.device_ptr(stream);

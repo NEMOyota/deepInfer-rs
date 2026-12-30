@@ -42,9 +42,16 @@ impl Weight {
         let mut data = Vec::new();
         data.try_reserve_exact(bytes.len()).map_err(Error::wrap)?;
         data.resize(bytes.len(), 0);
-        self.file
-            .read_exact_at(&mut data, self.offset + bytes.start as u64)?;
+        self.read_into(bytes.start, &mut data)?;
         Ok(data)
+    }
+    /// Positional read into reusable host staging storage.
+    pub fn read_into(&self, start: usize, dst: &mut [u8]) -> Result<()> {
+        if start > self.bytes || dst.len() > self.bytes - start {
+            candle_core::bail!("weight read out of bounds")
+        }
+        self.file.read_exact_at(dst, self.offset + start as u64)?;
+        Ok(())
     }
     pub fn read(&self) -> Result<Vec<u8>> {
         self.range(0..self.bytes)
@@ -208,6 +215,14 @@ impl Checkpoint {
     /// Each local expert is contiguous in storage. A TP rank selects only
     /// its FFN channels during packing, including partial Q6_K superblocks.
     pub fn experts(&self, layer: usize, proj: Projection, part: &Partition) -> Result<Vec<u8>> {
+        self.expert_view(layer, proj, part)?.read()
+    }
+    pub(crate) fn expert_view(
+        &self,
+        layer: usize,
+        proj: Projection,
+        part: &Partition,
+    ) -> Result<Weight> {
         let s = self.shape()?;
         if part.shape() != s || layer >= self.layers()? {
             candle_core::bail!("wrong partition or layer")
@@ -224,7 +239,11 @@ impl Checkpoint {
         )?;
         let e = part.experts();
         let stride = w.bytes() / s.experts;
-        w.range(e.start * stride..e.end * stride)
+        let mut local = w.clone();
+        local.offset += (e.start * stride) as u64;
+        local.shape[0] = e.len();
+        local.bytes = e.len() * stride;
+        Ok(local)
     }
 }
 #[derive(Clone, Copy, Debug)]

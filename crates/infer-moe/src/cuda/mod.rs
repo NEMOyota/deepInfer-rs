@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 pub use cudarc::nccl::Id;
 mod route;
+mod staging;
 pub use route::{Dispatch, Experts, Frame, Reduction};
 
 fn check(rc: i32) -> Result<()> {
