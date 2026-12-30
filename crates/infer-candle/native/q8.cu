@@ -303,6 +303,11 @@ extern "C" const char* infer_q8_linear(uint64_t weights, uint64_t x, uint64_t ds
     } else if (n <= 1024 && k % 128 == 0 && m <= 256) {
       prefill_mm<4, 2, 4, 2>
           <<<dim3(n / 32, (m + 31) / 32), 256, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+    } else if (n > 1024 && m > 64 && (m + 95) / 96 <= (m + 127) / 128) {
+      // Fit 96 rows when this needs no more blocks than the 128-row
+      // kernel. Use the same K order and fewer inactive rows per block.
+      prefill_mm<12, 4, 1, 3>
+          <<<dim3(n / 64, (m + 95) / 96), 128, 0, stream>>>(w, scales, act, out, m, n, k / 32);
     } else if (m <= 128 || n <= 1024) {
       prefill_mm<8, 4, 1, 4>
           <<<dim3(n / 64, (m + 63) / 64), 128, 0, stream>>>(w, scales, act, out, m, n, k / 32);
