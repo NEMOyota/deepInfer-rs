@@ -2,7 +2,7 @@
 
 Rust 推理引擎，支持 Qwen2、Qwen3 的分页 KV、分块 Prefill、CUDA Graph 解码，以及单机 TP 和 DP。CPU 模拟器用于验证调度与资源生命周期，真实推理走 Candle 与自定义 CUDA 算子。
 
-[CUDA 构建、并行部署与数值核对](docs/cuda.md) · [设备实验](docs/sm86-results.md)
+[CUDA 构建、并行部署与数值核对](docs/cuda.md) · [设备实验](docs/sm86-results.md) · [本地流式服务与故障注入](docs/serving.md)
 
 在 4 张 RTX 3080 20 GiB 上，8B Q8_0 文本模型的单请求吞吐以 TP4 最高，并发 32 以 DP4 最高。测试使用引擎内的固定请求计划。网络开销、输入长度与模型配置都会改变结果。
 

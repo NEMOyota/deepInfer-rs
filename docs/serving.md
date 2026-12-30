@@ -1,0 +1,98 @@
+# 本机流式推理
+
+`infer-serve` 用独立 CUDA 进程执行 Qwen 文本模型。多个请求共用队列和分页 KV。单副本内切 TP，副本间按请求选路。HTTP 只监听 IPv4 回环地址，适合本机压测和功能验证，未提供鉴权、TLS 或多租户隔离。
+
+## 构建并启动
+
+先完成 [CUDA 构建环境](cuda.md#构建) 配置，用同一份代码构建服务和工作进程。以下示例在仓库根目录运行，`WEIGHTS` 是本机 MiniCPM-o 4.5 Q8_0 文本 GGUF 的绝对路径。切分方式为两份副本，每份各占两卡。
+
+```sh
+cargo build --locked --release -p infer-serve -p infer-candle --features parallel --bins
+export BIN="${CARGO_TARGET_DIR:-$PWD/target}/release"
+export INFER_WORKER="$BIN/infer-worker"
+export RUN="$(mktemp -d)"
+# Python 3.11+，gguf 0.17.1、tokenizers 0.21.4、numpy、torch。生成词表无需 GPU。
+python3 scripts/gguf_reference.py "$WEIGHTS" "$RUN" --tokenizer-only
+cat > "$RUN/model.json" <<EOF
+{
+  "model": "mini-text",
+  "checkpoint": "$WEIGHTS",
+  "tokenizer": "$RUN/tokenizer.json",
+  "template": "chatml-no-think",
+  "kernel": "q8all",
+  "devices": [0, 1, 2, 3],
+  "tp": 2,
+  "pages": 512,
+  "port": 8586,
+  "prime_graphs": true,
+  "notify": true
+}
+EOF
+"$BIN/infer-serve" "$RUN/model.json"
+```
+
+也可以用含 `tokenizer.json` 的 Qwen HF 目录。将 `checkpoint` 改为目录，去掉 `tokenizer`，将 `kernel` 改为 `tile64`，并根据实际模型选 `chatml` 或只接受文本补全的 `completion`。系统未执行 HF 的通用聊天模板。GGUF 只验证了上面的 Qwen3 文本主干和 Qwen2 BPE，未加载图像和音频模块。
+
+| 目标 | devices | tp | 每个副本 |
+| --- | --- | --- | --- |
+| 单卡 | [0] | 1 | 一份权重和缓存 |
+| TP2 | [0,1] | 2 | 两份分片 |
+| TP4 | [0,1,2,3] | 4 | 四份分片 |
+| TP2 × DP2 | [0,1,2,3] | 2 | 前两卡一组，后两卡另一组 |
+| DP4 | [0,1,2,3] | 1 | 每卡一份权重和缓存 |
+
+设备编号以进程可见设备为准。每份副本有独立的页池，示例共 512 × 16 个位置，默认上下文取页池和模型上限中的较小值。每条新请求按整个提示和生成上限预留页，长请求设置过大的 `max_tokens` 会限制并发。图预热只包括指定的解码宽度，默认是 1 到 128 的二次幂中满足预算的宽度。服务完整启动后才接收请求。
+
+## 客户端
+
+```sh
+curl -sS http://127.0.0.1:8586/health
+curl -sS http://127.0.0.1:8586/v1/models
+curl -N -H 'Content-Type: application/json' http://127.0.0.1:8586/v1/chat/completions \
+  -d '{"model":"mini-text","messages":[{"role":"user","content":"中国的首都是哪里？"}],"temperature":0,"max_tokens":32,"stream":true,"stream_options":{"include_usage":true}}'
+curl -sS http://127.0.0.1:8586/metrics
+```
+
+- `/v1/completions` 接受 `prompt` 字符串或一条 ID 数组。两个生成接口只支持单结果贪心，`temperature=0`、`n=1`。扩展参数 `return_token_ids` 返回 ID，`ignore_eos` 用于定长测试。
+- 有界输出队列满时，暂停该请求。客户端断开会取消请求，但在途任务仍须收到设备回执才可归还页面。SSE 发出响应头后若生成失败，会在流中报告错误，客户端需读取终止事件。
+- 每份副本最多同时执行一个计划。故障后整组停止接单，后台线程等待子进程全部退出，其他健康副本可继续服务。没有自动重建或重新执行已经流出的请求。确认所有副本健康需核对每组指标。
+- 默认不缓存跨请求的前缀。仅当输入确实重复且请求方属于可共享的信任域时考虑 `prefix_pages`。设为 256 时可缓存 4,096 个位置。再设 `prefix_wait_steps=4`、`prefix_min_saved=384` 可以让同批的读者等待将要提交的页。等待上限按准入轮次计，未承诺固定毫秒数。
+
+## 可重复的本机测试
+
+停止上面的交互服务后再测试。每个脚本会自行启动服务，将测量和启动日志写到独立目录，然后发 SIGTERM 并等待退出。客户端额外依赖 `aiohttp`。保持同一模型、脚本、显卡、驱动和端口，压测仅使用合成输入 ID。以下命令测试相同服务上的两套前缀策略。
+
+```sh
+python3 scripts/serve_probe.py "$BIN/infer-serve" "$RUN/model.json" "$RUN/probe"
+python3 - "$RUN" <<'PY'
+from pathlib import Path
+import json,sys
+out=Path(sys.argv[1])
+cfg=json.loads((out/'model.json').read_text())
+for mode,turns,saved in [('a',0,0),('b',4,384)]:
+    cfg.update(prefix_pages=256, prefix_wait_steps=turns, prefix_min_saved=saved)
+    (out/(mode+'.json')).write_text(json.dumps(cfg))
+PY
+for trial in a1 b1 b2 a2; do
+    python3 scripts/serve_load.py "$BIN/infer-serve" "$RUN/${trial%?}.json" \
+      "$RUN/$trial" --plan benchmarks/http-prefix.json --warmup 1 --repeats 3 || exit 1
+done
+python3 scripts/serve_results.py "$RUN"/{a1,b1,b2,a2} > "$RUN/summary.csv"
+python3 scripts/serve_results.py --windows "$RUN"/{a1,b1,b2,a2} > "$RUN/windows.csv"
+python3 scripts/paired_streams.py "$RUN"/{a1,b1,a2,b2} > "$RUN/pairs.csv"
+python3 scripts/paired_streams.py --forks "$RUN"/{a1,b1,a2,b2} > "$RUN/forks.csv"
+```
+
+`benchmarks/http.json` 测无共享前缀的 C1、C8、混合、长输入、C32 和错峰到达。在相同二进制上只切换 `notify=false/true` 即可比较 50 µs 定时检查和回执唤醒。计时从客户端发送到收到响应，排除启动、预热与图捕获。TTFT 按首个含 ID 的事件，首个可见文字单独计时。ITL 仅统计每个输出事件都含一个 ID 的请求，保留样本数。CPU 核数由服务主进程的 user 和 system 时间计算，未累计 GPU 子进程。
+
+`summary.csv` 的 `different` 总是对齐第一个目录，正反序逐轮比较用 `pairs.csv`，首差位置从零开始。调度和页命中会改变分块与矩阵形状。出现分歧时可用 [固定历史检查](cuda.md) 对比分数，不能用通过率替代逐请求核对。
+
+### 单独的故障注入
+
+仅在 Linux、专用空卡和空闲端口上运行，保持 4 张卡、TP2 × DP2、图预热开启、前缀缓存关闭，并显式设置 `INFER_WORKER`。脚本只对本次启动的私有 worker 进程组执行一次故障注入。测试不会访问已有服务。
+
+```sh
+python3 scripts/serve_fault.py "$BIN/infer-serve" "$RUN/model.json" "$RUN/failure"
+```
+
+`fault.json` 记录两条并发请求收到输出事件的时间、注入时点、受损副本指标、错误事件和后继请求。测试验证受影响组的两个工作进程都退出，另一组生成完整的 160 个 token，并服务后继请求。最终检查空闲页与在途租约。不能用服务启动成功代替以上证据。

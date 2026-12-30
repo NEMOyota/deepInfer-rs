@@ -180,6 +180,11 @@ def main():
     p.add_argument("directory", type=Path)
     p.add_argument("--devices", type=int, default=2)
     p.add_argument("--dtype", choices=["float32", "float16"], default="float32")
+    p.add_argument(
+        "--tokenizer-only",
+        action="store_true",
+        help="Export a Qwen2 BPE tokenizer.json without loading model weights onto the GPU",
+    )
     args = p.parse_args()
     torch.set_num_threads(6)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -188,6 +193,10 @@ def main():
     tok = tokenizer(reader)
     root = args.directory
     root.mkdir(exist_ok=True, parents=True)
+    if args.tokenizer_only:
+        with (root / "tokenizer.json").open("x") as f:
+            f.write(tok.to_str(pretty=True))
+        return
     name = f"torch-{args.dtype}"
     plan = root / "cases.json"
     freeze = args.dtype == "float32"

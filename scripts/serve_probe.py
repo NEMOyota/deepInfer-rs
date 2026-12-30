@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import re
 import time
 
 import aiohttp
@@ -191,13 +192,32 @@ async def run(args, callback):
     args.out.mkdir(parents=True, exist_ok=True)
     cfg = json.loads(args.config.read_text())
     (args.out / "settings.json").write_text(json.dumps(cfg, indent=2))
-    assert cfg.get("port", 8080) > 0
+    if not __debug__:
+        raise RuntimeError("this verification script requires Python assertions")
     with (args.out / "server.log").open("xb") as log:
         p = await asyncio.create_subprocess_exec(
             args.server, args.config, stdout=log, stderr=log
         )
         try:
-            url = f"http://127.0.0.1:{cfg.get('port', 8080)}"
+            # Only probe a socket bound by this process. A failed bind on
+            # a busy port must not send traffic to somebody else's server.
+            async with asyncio.timeout(200):
+                while True:
+                    if p.returncode is not None:
+                        raise RuntimeError(
+                            f"server exited before readiness: {p.returncode}"
+                        )
+                    found = re.search(
+                        rb"(?m)^ready http://127[.]0[.]0[.]1:(\d+) ",
+                        (args.out / "server.log").read_bytes(),
+                    )
+                    if found:
+                        port = int(found[1])
+                        if cfg.get("port", 8080) not in (0, port):
+                            raise RuntimeError("startup port mismatch")
+                        break
+                    await asyncio.sleep(0.05)
+            url = f"http://127.0.0.1:{port}"
             async with aiohttp.ClientSession(
                 url,
                 connector=aiohttp.TCPConnector(limit=256, limit_per_host=256),
