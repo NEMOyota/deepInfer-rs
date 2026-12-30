@@ -3,11 +3,15 @@ mod attention;
 mod checkpoint;
 #[cfg(feature = "flashinfer")]
 mod flash;
+#[cfg(feature = "parallel")]
+pub mod group;
 mod model;
+mod runtime;
+pub use runtime::Runtime;
 #[cfg(feature = "flashinfer")]
 mod replay;
 mod shard;
-#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplayStats {
     pub primed: u64,
     pub captures: u64,
@@ -25,7 +29,7 @@ use std::{
 
 /// Select the paged CUDA implementation explicitly. The reference mode is always
 /// available for a same-binary A/B comparison.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kernels {
     #[default]
     Reference,

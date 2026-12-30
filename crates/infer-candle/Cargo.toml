@@ -6,7 +6,7 @@ version.workspace = true
 [features]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 flashinfer = ["cuda"]
-parallel = ["flashinfer", "dep:cudarc"]
+parallel = ["flashinfer", "dep:cudarc", "dep:libc", "infer-core/wire"]
 
 [dependencies]
 candle-core = "=0.11.1"
@@ -16,3 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 half = "2"
 cudarc = { version = "=0.19.10", default-features = false, features = ["nccl-02027"], optional = true }
+libc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "infer-worker"
+path = "src/bin/infer-worker.rs"
+required-features = ["parallel"]

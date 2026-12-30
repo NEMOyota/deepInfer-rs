@@ -734,6 +734,7 @@ dependencies = [
  "cudarc",
  "half",
  "infer-core",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -753,6 +754,9 @@ dependencies = [
 [[package]]
 name = "infer-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "infer-hybrid"

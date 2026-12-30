@@ -1,0 +1,443 @@
+//! Local tensor parallelism. One child owns each device and its entire CUDA
+//! context. A failed rank is fenced by reaping the whole group before the
+//! engine sees a terminal error. A live group's page leases span all ranks.
+mod rank;
+mod wire;
+pub use rank::rank_main;
+
+use crate::{Kernels, ReplayStats, shard::Layout};
+use candle_core::{Device, Tensor};
+use infer_core::{
+    Backend, BatchPlan, Capabilities, Completion, ItemCompletion, SubmitOutcome, Tick,
+};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    io::{Read, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use wire::{Init, Response};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
+#[derive(Clone, Debug)]
+pub struct GroupConfig {
+    pub worker: PathBuf,
+    pub checkpoint: PathBuf,
+    pub devices: Vec<usize>,
+    pub pages: usize,
+    pub page_size: usize,
+    pub kernels: Kernels,
+    pub graphs: Vec<usize>,
+    /// Opt in to expensive full-vocabulary transfers for numerical validation.
+    pub collect_logits: bool,
+    pub timeout: Duration,
+}
+
+struct Peer {
+    child: Child,
+    command: UnixStream,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct Message {
+    rank: usize,
+    reply: Response,
+    logits: Option<Vec<f32>>,
+}
+
+fn read_replies(
+    mut socket: UnixStream,
+    rank: usize,
+    sender: &mpsc::Sender<Message>,
+) -> Result<(), Box<dyn Error>> {
+    let mut vocab = 0;
+    while let Some(reply) = wire::read_frame::<Response>(&mut socket)? {
+        let mut logits = None;
+        match &reply {
+            Response::Ready { vocab: v, .. } => vocab = *v,
+            Response::Done { logit_rows, .. } if *logit_rows > 0 => {
+                let mut data = vec![0; wire::logit_bytes(*logit_rows, vocab)?];
+                socket.read_exact(&mut data)?;
+                logits = Some(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                );
+            }
+            _ => (),
+        }
+        let terminal = matches!(reply, Response::Error(_));
+        if sender
+            .send(Message {
+                rank,
+                reply,
+                logits,
+            })
+            .is_err()
+            || terminal
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+impl Peer {
+    fn launch(
+        worker: &Path,
+        init: Init,
+        sender: mpsc::Sender<Message>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (mut cmd, child_end) = UnixStream::pair()?;
+        cmd.set_write_timeout(Some(Duration::from_secs(5)))?;
+        cmd.write_all(&wire::encode(&init)?)?;
+        let child = Command::new(worker)
+            .stdin(Stdio::from(OwnedFd::from(child_end)))
+            .spawn()?;
+        let rank = init.rank;
+        let peer = Self {
+            child,
+            command: cmd,
+        };
+        let rx = peer.command.try_clone()?;
+        thread::Builder::new()
+            .name(format!("receipt-{rank}"))
+            .spawn(move || {
+                if let Err(error) = read_replies(rx, rank, &sender) {
+                    let _ = sender.send(Message {
+                        rank,
+                        reply: Response::Error(error.to_string()),
+                        logits: None,
+                    });
+                }
+            })?;
+        Ok(peer)
+    }
+}
+
+struct InFlight {
+    job: u64,
+    sample_ids: Vec<(u64, bool)>,
+    since: Instant,
+    seen: Vec<bool>,
+    outcome: Option<(Vec<u32>, ReplayStats)>,
+}
+
+pub struct GroupBackend {
+    peers: Vec<Peer>,
+    replies: mpsc::Receiver<Message>,
+    active: Option<InFlight>,
+    eos: Option<u32>,
+    vocab: usize,
+    timeout: Duration,
+    diagnostics: bool,
+    logits: Option<Tensor>,
+    stats: ReplayStats,
+    failed: Option<String>,
+    unfenced: bool,
+}
+
+impl GroupBackend {
+    pub fn load(cfg: GroupConfig) -> Result<Self, Box<dyn Error>> {
+        let world = cfg.devices.len();
+        if world == 0
+            || world > i32::MAX as usize
+            || cfg.timeout.is_zero()
+            || cfg.devices.iter().collect::<BTreeSet<_>>().len() != world
+        {
+            return Err("expected distinct GPU ordinals and a positive deadline".into());
+        }
+        let model: crate::model::Config =
+            serde_json::from_slice(&std::fs::read(cfg.checkpoint.join("config.json"))?)?;
+        model.validate()?;
+        Layout::for_rank(
+            0,
+            world,
+            model.num_attention_heads,
+            model.num_key_value_heads,
+            model.intermediate_size,
+        )?;
+        let id = if world == 1 {
+            vec![]
+        } else {
+            cudarc::nccl::Id::new()
+                .map_err(|e| format!("NCCL bootstrap: {:?}", e.0))?
+                .internal()
+                .to_vec()
+        };
+        let (tx, replies) = mpsc::channel();
+        let mut peers = Vec::with_capacity(world);
+        for (rank, &device) in cfg.devices.iter().enumerate() {
+            peers.push(Peer::launch(
+                &cfg.worker,
+                Init {
+                    device,
+                    rank,
+                    world,
+                    id: id.clone(),
+                    parent: std::process::id(),
+                    dir: cfg.checkpoint.clone(),
+                    pages: cfg.pages,
+                    page_size: cfg.page_size,
+                    kernels: cfg.kernels,
+                    graphs: cfg.graphs.clone(),
+                    collect_logits: rank == 0 && cfg.collect_logits,
+                },
+                tx.clone(),
+            )?);
+        }
+        drop(tx);
+        let mut ready = vec![false; world];
+        let start = Instant::now();
+        for _ in 0..world {
+            let budget = Duration::from_secs(180).saturating_sub(start.elapsed());
+            let Message { rank, reply, .. } = replies.recv_timeout(budget)?;
+            match reply {
+                Response::Ready { eos, vocab }
+                    if !ready[rank] && vocab == model.vocab_size && eos == model.eos_token_id =>
+                {
+                    ready[rank] = true
+                }
+                other => return Err(format!("rank {rank} startup: {other:?}").into()),
+            }
+        }
+        Ok(Self {
+            peers,
+            replies,
+            active: None,
+            eos: model.eos_token_id,
+            vocab: model.vocab_size,
+            timeout: cfg.timeout,
+            diagnostics: cfg.collect_logits,
+            logits: None,
+            stats: ReplayStats::default(),
+            failed: None,
+            unfenced: false,
+        })
+    }
+
+    pub fn eos(&self) -> Option<u32> {
+        self.eos
+    }
+    pub fn last_logits(&self) -> Option<&Tensor> {
+        self.logits.as_ref()
+    }
+    pub fn replay_stats(&self) -> ReplayStats {
+        self.stats
+    }
+    pub fn fence_error(&self) -> Option<&str> {
+        self.failed.as_deref().filter(|_| self.unfenced)
+    }
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+    pub fn worker_ids(&self) -> Vec<u32> {
+        self.peers.iter().map(|p| p.child.id()).collect()
+    }
+
+    fn fence(&mut self, why: String) {
+        self.failed = Some(why);
+        // Signal everyone before waiting for anyone. Another rank could be
+        // blocked in the collective whose peer just died.
+        for p in &mut self.peers {
+            let _ = p.child.kill();
+        }
+        for p in &mut self.peers {
+            if let Err(e) = p.child.wait() {
+                self.unfenced = true;
+                if let Some(reason) = &mut self.failed {
+                    reason.push_str(&format!(", wait failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn take_reply(&mut self, msg: Message) -> Result<bool, String> {
+        let flight = self.active.as_mut().ok_or("spurious completion")?;
+        let Message {
+            rank,
+            reply,
+            logits,
+        } = msg;
+        let Response::Done {
+            job,
+            samples,
+            replay,
+            logit_rows,
+        } = reply
+        else {
+            return Err(format!("rank {rank}: {reply:?}"));
+        };
+        if job != flight.job
+            || flight.seen[rank]
+            || flight.sample_ids.iter().filter(|(_, s)| *s).count() != samples.len()
+            || samples.iter().any(|&s| s as usize >= self.vocab)
+        {
+            return Err(format!(
+                "rank {rank} returned malformed acknowledgement for {job}"
+            ));
+        }
+        let rows = if self.diagnostics && rank == 0 {
+            samples.len()
+        } else {
+            0
+        };
+        if logit_rows != rows || logits.is_some() != (rows > 0) {
+            return Err(format!("rank {rank}: invalid logit payload"));
+        }
+        if let Some(data) = logits {
+            self.logits = Some(
+                Tensor::from_vec(data, (rows, self.vocab), &Device::Cpu)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some((other, stats)) = &flight.outcome {
+            if *other != samples || *stats != replay {
+                return Err(format!("rank disagreement at job {job}"));
+            }
+        } else {
+            flight.outcome = Some((samples, replay));
+        }
+        flight.seen[rank] = true;
+        Ok(flight.seen.iter().all(|x| *x))
+    }
+
+    fn retire(&mut self) -> Vec<Completion> {
+        if self.unfenced {
+            return vec![];
+        }
+        let flight = self.active.take().unwrap();
+        let result = match &self.failed {
+            Some(why) => Err(why.clone()),
+            None => {
+                let (tokens, stats) = flight.outcome.unwrap();
+                self.stats = stats;
+                let mut ids = tokens.into_iter();
+                Ok(flight
+                    .sample_ids
+                    .into_iter()
+                    .map(|(id, sample)| ItemCompletion {
+                        id,
+                        token: if sample { ids.next() } else { None },
+                    })
+                    .collect())
+            }
+        };
+        vec![Completion {
+            job: flight.job,
+            result,
+        }]
+    }
+}
+
+impl Backend for GroupBackend {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mixed: true,
+            paged_storage: true,
+            direct_paged_attention: true,
+            max_inflight: 1,
+        }
+    }
+
+    fn submit(&mut self, p: &BatchPlan, _: Tick) -> SubmitOutcome {
+        if let Some(why) = &self.failed {
+            return SubmitOutcome::Rejected(why.clone());
+        }
+        if self.active.is_some() || p.items.is_empty() {
+            return SubmitOutcome::Rejected("empty plan or busy group".into());
+        }
+        let bytes = match wire::encode(p) {
+            Ok(b) => b,
+            Err(e) => return SubmitOutcome::Rejected(e.to_string()),
+        };
+        self.logits = None;
+        self.active = Some(InFlight {
+            job: p.job,
+            since: Instant::now(),
+            seen: vec![false; self.peers.len()],
+            outcome: None,
+            sample_ids: p.items.iter().map(|i| (i.id, i.sample)).collect(),
+        });
+        for (rank, peer) in self.peers.iter_mut().enumerate() {
+            if let Err(e) = peer.command.write_all(&bytes) {
+                self.fence(format!("rank {rank} submission: {e}"));
+                return SubmitOutcome::Unknown;
+            }
+        }
+        SubmitOutcome::Accepted
+    }
+
+    fn poll(&mut self, _: Tick) -> Vec<Completion> {
+        let Some(flight) = &self.active else {
+            return vec![];
+        };
+        let (since, job) = (flight.since, flight.job);
+        while self.failed.is_none() {
+            match self.replies.try_recv() {
+                Ok(msg) => match self.take_reply(msg) {
+                    Ok(false) => continue,
+                    Ok(true) => break,
+                    Err(e) => self.fence(e),
+                },
+                // A slow caller may poll after the deadline even though every
+                // receipt is already buffered. Drain those before declaring a stall.
+                Err(mpsc::TryRecvError::Empty) if since.elapsed() >= self.timeout => {
+                    self.fence(format!("timeout on job {job}"))
+                }
+                Err(mpsc::TryRecvError::Empty) => return vec![],
+                Err(mpsc::TryRecvError::Disconnected) => self.fence("workers disconnected".into()),
+            }
+        }
+        self.retire()
+    }
+}
+
+impl Drop for GroupBackend {
+    fn drop(&mut self) {
+        if self.failed.is_some() {
+            return;
+        }
+        if self.active.is_some() {
+            self.fence("shutdown during pending execution".into());
+            return;
+        }
+        for peer in &mut self.peers {
+            let _ = peer.command.write_all(&[0; 4]);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if self
+                .peers
+                .iter_mut()
+                .all(|p| matches!(p.child.try_wait(), Ok(Some(_))))
+            {
+                break;
+            }
+            // EOF from the ranks wakes the readers. Use a timeout so a stalled
+            // destructor does not hold shutdown indefinitely.
+            if matches!(
+                self.replies.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) {
+                break;
+            }
+        }
+    }
+}

@@ -49,16 +49,19 @@ pub struct Progress {
     pub reused: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct PageHandle {
     pub slot: usize,
     pub generation: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub enum Phase {
     Prefill,
     Decode,
 }
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatchItem {
     pub id: Id,
     pub phase: Phase,
@@ -69,6 +72,7 @@ pub struct BatchItem {
     pub pages: Vec<PageHandle>,
 }
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "wire", derive(serde::Serialize, serde::Deserialize))]
 pub struct BatchPlan {
     pub job: Id,
     pub page_size: usize,

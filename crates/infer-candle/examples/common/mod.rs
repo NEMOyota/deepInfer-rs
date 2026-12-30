@@ -1,5 +1,5 @@
 use candle_core::Device;
-use infer_candle::{Attention, CandleBackend};
+use infer_candle::{Attention, CandleBackend, Kernels, Runtime};
 use std::{error::Error, path::Path};
 
 pub fn load(
@@ -7,31 +7,72 @@ pub fn load(
     backend: &str,
     pages: usize,
     size: usize,
-) -> Result<CandleBackend, Box<dyn Error>> {
-    let (device, attention) = match backend {
-        "cpu" => (Device::Cpu, Attention::Candle),
-        "cuda" => (Device::new_cuda(0)?, Attention::Candle),
-        "graph" | "flash" | "scatter" | "rotary" => (Device::new_cuda(0)?, Attention::FlashInfer),
+    _collect_logits: bool,
+) -> Result<Runtime, Box<dyn Error>> {
+    let (width, mode) = match backend.split_once('-') {
+        Some((tp, mode)) => (
+            Some(
+                tp.strip_prefix("tp")
+                    .ok_or("expected tpN")?
+                    .parse::<usize>()?,
+            ),
+            mode,
+        ),
+        None => (None, backend),
+    };
+    let (kernels, graphs) = match mode {
+        "cpu" | "cuda" | "flash" => (Kernels::Reference, vec![]),
+        "scatter" => (Kernels::Scatter, vec![]),
+        "rotary" => (Kernels::Rotary, vec![]),
+        "graph" => (
+            Kernels::Rotary,
+            [1, 2, 4, 8, 16, 32, 64, 128]
+                .into_iter()
+                .filter(|w| *w <= pages)
+                .collect(),
+        ),
         _ => return Err("invalid backend".into()),
     };
-    let model = CandleBackend::load_with_kernels(
-        Path::new(dir),
-        device,
-        attention,
-        pages,
-        size,
-        if backend == "rotary" || backend == "graph" {
-            infer_candle::Kernels::Rotary
-        } else if backend == "scatter" {
-            infer_candle::Kernels::Scatter
-        } else {
-            infer_candle::Kernels::Reference
-        },
-    )?;
-    let model = if backend == "graph" {
-        model.with_decode_graphs(&[1, 2, 4, 8, 16, 32, 64, 128])?
+    let attention = if matches!(mode, "cpu" | "cuda") {
+        Attention::Candle
     } else {
-        model
+        Attention::FlashInfer
     };
-    Ok(model)
+    if let Some(world) = width {
+        if attention != Attention::FlashInfer || !(1..=128).contains(&world) {
+            return Err("invalid parallel geometry or attention".into());
+        }
+        #[cfg(feature = "parallel")]
+        {
+            use infer_candle::group::{GroupBackend, GroupConfig};
+            let worker = std::env::var_os("INFER_WORKER")
+                .ok_or("set INFER_WORKER to the rank binary")?
+                .into();
+            let backend = GroupBackend::load(GroupConfig {
+                worker,
+                checkpoint: dir.into(),
+                devices: (0..world).collect(),
+                pages,
+                page_size: size,
+                kernels,
+                graphs,
+                collect_logits: _collect_logits,
+                timeout: std::time::Duration::from_secs(45),
+            })?;
+            return Ok(Runtime::Group(Box::new(backend)));
+        }
+        #[cfg(not(feature = "parallel"))]
+        return Err("rebuild with --features parallel".into());
+    }
+    let device = if mode == "cpu" {
+        Device::Cpu
+    } else {
+        Device::new_cuda(0)?
+    };
+    let mut model =
+        CandleBackend::load_with_kernels(Path::new(dir), device, attention, pages, size, kernels)?;
+    if !graphs.is_empty() {
+        model = model.with_decode_graphs(&graphs)?;
+    }
+    Ok(Runtime::Local(Box::new(model)))
 }

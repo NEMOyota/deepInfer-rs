@@ -1,7 +1,7 @@
 //! Engine-visible timings. A case is one simultaneous burst, with EOS and prefix reuse off.
 //! Encode prompts deterministically before starting the clock. Do no I/O inside a window.
 mod common;
-use infer_candle::CandleBackend;
+use infer_candle::Runtime;
 use infer_core::{Engine, EventKind, FinishReason, Limits, Request, RequestState};
 use serde::Deserialize;
 use serde_json::json;
@@ -30,7 +30,7 @@ fn prompt(id: usize, size: usize) -> Vec<u32> {
 }
 
 fn burst(
-    e: &mut Engine<CandleBackend>,
+    e: &mut Engine<Runtime>,
     c: &Case,
     backend: &str,
     round: i32,
@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, dir, backend, plan, repeats] = args.as_slice() else {
         return Err(
-            "usage: device_bench WEIGHTS cpu|cuda|flash|scatter|rotary|graph PLAN.json REPEATS"
+            "usage: device_bench WEIGHTS cpu|cuda|[tpN-]flash|scatter|rotary|graph PLAN.json REPEATS"
                 .into(),
         );
     };
@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first = cases.first().ok_or("empty plan")?;
     let size = 16;
     let pages = 2048;
-    let model = common::load(dir, backend, pages, size)?;
+    let model = common::load(dir, backend, pages, size, false)?;
     let mut engine = Engine::with_limits(
         model,
         Limits {

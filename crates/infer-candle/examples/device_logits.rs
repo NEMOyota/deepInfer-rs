@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|c| (c.prompt.len() + c.forced.len()).div_ceil(size))
         .max()
         .ok_or("empty cases")?;
-    let mut model = common::load(weights, backend, pages.max(128), size)?;
+    let mut model = common::load(weights, backend, pages.max(128), size, true)?;
     let mut file = BufWriter::with_capacity(1 << 20, File::create_new(output)?);
     let mut job = 0;
     for (i, case) in cases.iter().enumerate() {
@@ -68,7 +68,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             if !matches!(status, SubmitOutcome::Accepted) {
                 return Err(format!("submit {job}: {status:?}").into());
             }
-            let receipt = model.poll(job).pop().ok_or("missing receipt")?;
+            let receipt = loop {
+                if let Some(receipt) = model.poll(job).pop() {
+                    break receipt;
+                }
+                if let Some(error) = model.fence_error() {
+                    return Err(error.to_owned().into());
+                }
+                std::thread::yield_now();
+            };
             assert_eq!(job, receipt.job);
             let result = receipt.result?;
             greedy.push(result[0].token.ok_or("no token")?);
