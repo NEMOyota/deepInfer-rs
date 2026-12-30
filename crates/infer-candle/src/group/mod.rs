@@ -155,6 +155,36 @@ pub struct GroupBackend {
 
 impl GroupBackend {
     pub fn load(cfg: GroupConfig) -> Result<Self, Box<dyn Error>> {
+        let mut group = Self::launch(cfg)?;
+        group.handshake(Instant::now())?;
+        Ok(group)
+    }
+
+    /// Split an ordered device list into independent TP groups. Launch on the
+    /// supervising thread, then let all ranks load weights concurrently.
+    pub fn load_replicas(cfg: GroupConfig, tp: usize) -> Result<Vec<Self>, Box<dyn Error>> {
+        if tp == 0
+            || cfg.devices.is_empty()
+            || !cfg.devices.len().is_multiple_of(tp)
+            || cfg.devices.iter().collect::<BTreeSet<_>>().len() != cfg.devices.len()
+        {
+            return Err("replicas require distinct devices in complete groups".into());
+        }
+        let mut groups = Vec::new();
+        for devices in cfg.devices.chunks_exact(tp) {
+            groups.push(Self::launch(GroupConfig {
+                devices: devices.to_vec(),
+                ..cfg.clone()
+            })?);
+        }
+        let start = Instant::now();
+        for group in &mut groups {
+            group.handshake(start)?;
+        }
+        Ok(groups)
+    }
+
+    fn launch(cfg: GroupConfig) -> Result<Self, Box<dyn Error>> {
         let world = cfg.devices.len();
         if world == 0
             || world > i32::MAX as usize
@@ -203,20 +233,6 @@ impl GroupBackend {
             )?);
         }
         drop(tx);
-        let mut ready = vec![false; world];
-        let start = Instant::now();
-        for _ in 0..world {
-            let budget = Duration::from_secs(180).saturating_sub(start.elapsed());
-            let Message { rank, reply, .. } = replies.recv_timeout(budget)?;
-            match reply {
-                Response::Ready { eos, vocab }
-                    if !ready[rank] && vocab == model.vocab_size && eos == model.eos_token_id =>
-                {
-                    ready[rank] = true
-                }
-                other => return Err(format!("rank {rank} startup: {other:?}").into()),
-            }
-        }
         Ok(Self {
             peers,
             replies,
@@ -230,6 +246,24 @@ impl GroupBackend {
             failed: None,
             unfenced: false,
         })
+    }
+
+    fn handshake(&mut self, start: Instant) -> Result<(), Box<dyn Error>> {
+        let world = self.peers.len();
+        let mut ready = vec![false; world];
+        for _ in 0..world {
+            let budget = Duration::from_secs(180).saturating_sub(start.elapsed());
+            let Message { rank, reply, .. } = self.replies.recv_timeout(budget)?;
+            match reply {
+                Response::Ready { eos, vocab }
+                    if !ready[rank] && vocab == self.vocab && eos == self.eos =>
+                {
+                    ready[rank] = true
+                }
+                other => return Err(format!("rank {rank} startup: {other:?}").into()),
+            }
+        }
+        Ok(())
     }
 
     pub fn eos(&self) -> Option<u32> {
@@ -347,6 +381,10 @@ impl GroupBackend {
 }
 
 impl Backend for GroupBackend {
+    fn healthy(&self) -> bool {
+        self.failed.is_none()
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             mixed: true,

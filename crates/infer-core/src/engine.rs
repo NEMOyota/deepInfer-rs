@@ -1,3 +1,5 @@
+mod replicas;
+pub use replicas::*;
 mod scheduler;
 use crate::*;
 use std::collections::{BTreeMap, VecDeque};

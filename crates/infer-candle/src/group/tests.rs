@@ -3,8 +3,8 @@ use super::*;
 use infer_core::{Engine, FinishReason, Limits, Request, RequestState};
 use std::time::Duration;
 
-fn group(timeout: Duration) -> GroupBackend {
-    GroupBackend::load(GroupConfig {
+fn config(timeout: Duration) -> GroupConfig {
+    GroupConfig {
         worker: std::env::var_os("INFER_WORKER")
             .expect("build infer-worker and set INFER_WORKER")
             .into(),
@@ -16,8 +16,11 @@ fn group(timeout: Duration) -> GroupBackend {
         graphs: vec![1, 2],
         collect_logits: false,
         timeout,
-    })
-    .unwrap()
+    }
+}
+
+fn group(timeout: Duration) -> GroupBackend {
+    GroupBackend::load(config(timeout)).unwrap()
 }
 
 fn engine(backend: GroupBackend) -> Engine<GroupBackend> {
@@ -143,4 +146,97 @@ fn fence_group_on_non_output_worker_loss() {
 #[ignore = "real TP2 stalled worker"]
 fn fence_group_on_deadline() {
     rank_loss(true)
+}
+
+#[test]
+fn reject_overlapping_and_partial_groups_before_launch() {
+    let cfg = GroupConfig {
+        worker: PathBuf::new(),
+        checkpoint: PathBuf::new(),
+        devices: vec![0, 1, 0, 2],
+        pages: 2,
+        page_size: 2,
+        kernels: Kernels::Rotary,
+        graphs: vec![],
+        collect_logits: false,
+        timeout: Duration::from_secs(1),
+    };
+    for tp in [0, 2, 3, 8] {
+        let e = GroupBackend::load_replicas(cfg.clone(), tp).err().unwrap();
+        assert!(e.to_string().contains("distinct devices"));
+    }
+}
+
+#[test]
+#[ignore = "four CUDA devices, two independent communicators"]
+fn failed_tp_group_is_quarantined_while_its_neighbor_serves() {
+    use infer_core::{ReplicaSet, Routing};
+    let mut cfg = config(Duration::from_secs(10));
+    cfg.devices = vec![0, 1, 2, 3];
+    let groups = GroupBackend::load_replicas(cfg, 2).unwrap();
+    let pids = groups[0].worker_ids();
+    let victim = pids[1] as libc::pid_t;
+    let mut pool = ReplicaSet::new(
+        groups,
+        Limits {
+            pages: 8,
+            page_size: 4,
+            chunk: 16,
+            work_tokens: 32,
+            active: 2,
+            ..Limits::default()
+        },
+        Routing::RoundRobin,
+    )
+    .unwrap();
+    // SAFETY: target only the un-reaped child in the first group.
+    assert_eq!(unsafe { libc::kill(victim, libc::SIGSTOP) }, 0);
+    assert_eq!(pool.enqueue(request(1), 0).unwrap().replica, 0);
+    assert_eq!(pool.enqueue(request(2), 0).unwrap().replica, 1);
+    pool.step(0);
+    assert!(
+        pool.engines()
+            .iter()
+            .all(|e| e.inflight() && e.kv().leases() > 0)
+    );
+    let start = Instant::now();
+    // SAFETY: the same stopped worker is still owned by the test.
+    assert_eq!(unsafe { libc::kill(victim, libc::SIGKILL) }, 0);
+    while pool.inflight() {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        pool.step(start.elapsed().as_micros() as u64);
+        std::thread::yield_now();
+    }
+    let first = pool.take_terminal(1).unwrap();
+    assert!(matches!(
+        first.state,
+        RequestState::Terminal(FinishReason::Failed(_))
+    ));
+    let survivor = pool.take_terminal(2).unwrap();
+    assert_eq!(survivor.state, RequestState::Terminal(FinishReason::Length));
+    assert!(
+        pids.iter()
+            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+    );
+    assert_eq!(pool.enqueue(request(1), 20_000_000).unwrap().replica, 1);
+    let restart = Instant::now();
+    loop {
+        assert!(restart.elapsed() < Duration::from_secs(10));
+        pool.step(20_000_000 + restart.elapsed().as_micros() as u64);
+        if let Some(seq) = pool.take_terminal(1) {
+            assert_eq!(seq.state, RequestState::Terminal(FinishReason::Length));
+            assert_eq!(seq.output, survivor.output);
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        pool.engines()
+            .iter()
+            .all(|e| e.kv().leases() == 0 && e.kv().free() == 8)
+    );
+    eprintln!(
+        "TP2 x DP2: rank lost, sibling and successor each completed {} tokens, full KV recovered",
+        survivor.output.len()
+    );
 }

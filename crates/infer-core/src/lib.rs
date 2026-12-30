@@ -103,6 +103,11 @@ pub struct Completion {
     pub result: Result<Vec<ItemCompletion>, String>,
 }
 pub trait Backend {
+    /// Permanent failures must stop new admissions. In-flight jobs still need polling.
+    fn healthy(&self) -> bool {
+        true
+    }
+
     fn capabilities(&self) -> Capabilities;
     fn submit(&mut self, plan: &BatchPlan, now: Tick) -> SubmitOutcome;
     fn poll(&mut self, now: Tick) -> Vec<Completion>;

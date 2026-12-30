@@ -35,6 +35,10 @@ impl Runtime {
 }
 
 impl Backend for Runtime {
+    fn healthy(&self) -> bool {
+        dispatch!(self, healthy())
+    }
+
     fn capabilities(&self) -> Capabilities {
         dispatch!(self, capabilities())
     }

@@ -281,6 +281,10 @@ impl CandleBackend {
     }
 }
 impl Backend for CandleBackend {
+    fn healthy(&self) -> bool {
+        !self.sync_pending
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             mixed: true,
