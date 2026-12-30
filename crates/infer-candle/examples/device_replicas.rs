@@ -183,7 +183,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, weights, tp, dp, plan, repeats, policies] = args.as_slice() else {
         return Err(
-            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix".into(),
+            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive"
+                .into(),
         );
     };
     let tp: usize = tp.parse()?;
@@ -201,6 +202,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "rr" => Routing::RoundRobin,
                 "count" => Routing::LeastRequests,
                 "work" => Routing::LeastWork,
+                "adaptive" => Routing::Adaptive,
+                "unbounded" => Routing::Prefix {
+                    max_skew: usize::MAX,
+                },
                 "prefix" => Routing::Prefix { max_skew: 2 },
                 _ => return Err("unknown policy".into()),
             },

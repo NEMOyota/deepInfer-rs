@@ -158,3 +158,88 @@ fn full_queue_and_deadline_do_not_mask_an_idle_peer() {
     );
     assert_eq!(p.enqueue(make(3, 4), 2).unwrap().replica, 1);
 }
+
+#[test]
+fn cold_load_and_cancellation_reprice_the_next_route() {
+    let mut smart = pool(Routing::Adaptive);
+    let mut work = pool(Routing::LeastWork);
+    for (id, n) in [30, 2, 2, 2, 2, 12, 4].into_iter().enumerate() {
+        let r = make(id as u64, n);
+        assert_eq!(
+            smart.enqueue(r.clone(), 0).unwrap(),
+            work.enqueue(r, 0).unwrap()
+        );
+    }
+    smart.cancel(0, 0);
+    let assignment = smart.enqueue(make(7, 8), 0).unwrap();
+    assert_eq!(assignment.replica, 0);
+    assert_eq!(assignment.live_requests, 0);
+    assert_eq!(assignment.pending_tokens, 0);
+    assert!(smart.set_routing(Routing::RoundRobin).is_err());
+}
+
+#[test]
+fn cache_credit_gets_smaller_for_long_decodes() {
+    let test = |length| {
+        let mut p = ReplicaSet::new(
+            vec![Simulator::default(), Simulator::default()],
+            Limits {
+                pages: 256,
+                active: 32,
+                page_size: 4,
+                chunk: 8,
+                work_tokens: 16,
+                prefix_pages: 12,
+                ..Limits::default()
+            },
+            Routing::Adaptive,
+        )
+        .unwrap();
+        p.enqueue(make(0, 33), 0).unwrap();
+        for t in 0..12 {
+            p.step(t);
+        }
+        p.take_terminal(0).unwrap();
+        let first_elsewhere = (1..=18)
+            .find(|&id| {
+                let a = p
+                    .enqueue(
+                        Request {
+                            max_new_tokens: length,
+                            ..make(id, 33)
+                        },
+                        20,
+                    )
+                    .unwrap();
+                a.replica == 1
+            })
+            .unwrap();
+        p.close(22);
+        first_elsewhere
+    };
+    assert_eq!((test(1), test(8)), (17, 5));
+}
+
+#[test]
+fn idle_replica_wins_over_a_queued_prefix_match() {
+    let mut p = ReplicaSet::new(
+        vec![Simulator::default(), Simulator::default()],
+        Limits {
+            pages: 128,
+            active: 1,
+            page_size: 4,
+            prefix_pages: 12,
+            ..Limits::default()
+        },
+        Routing::Adaptive,
+    )
+    .unwrap();
+    p.enqueue(make(1, 33), 0).unwrap();
+    for i in 0..=4 {
+        p.step(i);
+    }
+    assert!(p.take_terminal(1).is_some());
+    let a = p.enqueue(make(2, 33), 10).unwrap();
+    assert_eq!((a.replica, a.cached_tokens), (0, 32));
+    assert_eq!(p.enqueue(make(3, 33), 10).unwrap().replica, 1);
+}
