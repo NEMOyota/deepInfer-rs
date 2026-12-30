@@ -3,7 +3,7 @@
 #[path = "common/prompt.rs"]
 mod prompts;
 use infer_candle::{
-    Kernels,
+    Kernels, Projection, TileLimit,
     group::{GroupBackend, GroupConfig},
 };
 use infer_core::{EventKind, FinishReason, Limits, ReplicaSet, Request, RequestState, Routing};
@@ -23,6 +23,8 @@ struct Case {
     decode: usize,
     chunk: usize,
     budget: usize,
+    #[serde(default)]
+    pages: Option<usize>,
     #[serde(default)]
     families: Vec<usize>,
     #[serde(default)]
@@ -181,9 +183,9 @@ fn window(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
-    let [_, weights, tp, dp, plan, repeats, policies] = args.as_slice() else {
+    let [_, weights, tp, dp, plan, repeats, policies, extra @ ..] = args.as_slice() else {
         return Err(
-            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive"
+            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive [rotary|tile64|q8|q8all]"
                 .into(),
         );
     };
@@ -211,7 +213,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
         ));
     }
-    let pages = 2048;
+    let first = cases.first().ok_or("no cases")?;
+    let pages = first.pages.unwrap_or(2048);
+    if pages == 0 || cases.iter().any(|c| c.pages.unwrap_or(2048) != pages) {
+        return Err("choose a common nonzero KV capacity".into());
+    }
+    let mode = match extra {
+        [] => "rotary",
+        [x] => x.as_str(),
+        _ => return Err("expected one kernel selection".into()),
+    };
+    let kernels = match mode {
+        "rotary" => Kernels::Rotary,
+        "tile64" => Kernels::Tiled(TileLimit::Rows64),
+        "q8" => Kernels::Q8(TileLimit::Rows64),
+        "q8all" => Kernels::Q8All(TileLimit::Rows64),
+        _ => return Err("unknown kernel selection".into()),
+    };
+    let projection = if extra.is_empty() {
+        Projection::Model
+    } else if tp == 1 {
+        Projection::Float
+    } else {
+        Projection::Sharded
+    };
     let size = 16;
     let start = Instant::now();
     let groups = GroupBackend::load_replicas(
@@ -223,17 +248,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             devices: (0..dp * tp).collect(),
             pages,
             page_size: size,
-            kernels: Kernels::Rotary,
-            projection: Default::default(),
+            kernels,
+            projection,
             reduction: Default::default(),
-            graphs: vec![1, 2, 4, 8, 16, 32, 64, 128],
+            graphs: [1, 2, 4, 8, 16, 32, 64, 128]
+                .into_iter()
+                .filter(|w| *w <= pages)
+                .collect(),
             collect_logits: false,
             timeout: Duration::from_secs(45),
         },
         tp,
     )?;
     eprintln!("loaded TP{tp} x DP{dp} in {:?}", start.elapsed());
-    let first = cases.first().ok_or("no cases")?;
+    eprintln!("kernels {kernels:?} projection {projection:?} pages {pages}");
     let limits = Limits {
         pages,
         page_size: size,
@@ -264,7 +292,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("invalid case".into());
         }
         for &(label, policy) in &options {
-            let mode = format!("tp{tp}-dp{dp}-{label}");
+            let mode = if extra.is_empty() {
+                format!("tp{tp}-dp{dp}-{label}")
+            } else {
+                format!("tp{tp}-dp{dp}-{mode}-{label}")
+            };
             for round in -2..=repeats {
                 pool.clear_prefix();
                 assert!(pool.engines().iter().all(|e| e.kv().free() == pages));
