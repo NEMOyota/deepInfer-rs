@@ -1,4 +1,5 @@
 //! Qwen2 dense forward. Linear layers operate on packed token rows from the entire plan.
+use crate::Kernels;
 use crate::attention::{Attention, Cache};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{
@@ -83,6 +84,7 @@ pub struct Model {
     cos: Tensor,
     sin: Tensor,
     attention: Attention,
+    kernels: Kernels,
 }
 impl Model {
     pub fn load(
@@ -91,6 +93,7 @@ impl Model {
         pages: usize,
         page_size: usize,
         attention: Attention,
+        kernels: Kernels,
     ) -> Result<Self> {
         config.validate()?;
         let d = config.dim();
@@ -135,7 +138,7 @@ impl Model {
                 gate: linear_no_bias(h, ff, mlp.pp("gate_proj"))?,
                 up: linear_no_bias(h, ff, mlp.pp("up_proj"))?,
                 down: linear_no_bias(ff, h, mlp.pp("down_proj"))?,
-                cache: Cache::new(rows, config.num_key_value_heads, d, dtype, &device)?,
+                cache: Cache::new(rows, config.num_key_value_heads, d, dtype, &device, kernels)?,
             });
         }
         Ok(Self {
@@ -148,6 +151,7 @@ impl Model {
             cos,
             sin,
             attention,
+            kernels,
         })
     }
     pub fn forward(&self, plan: &BatchPlan) -> Result<Option<Tensor>> {
@@ -166,7 +170,9 @@ impl Model {
         let cos = self.cos.index_select(&pos, 0)?;
         let sin = self.sin.index_select(&pos, 0)?;
         let cfg = &self.config;
-        let attention = self.attention.prepare(plan, cfg, &self.device)?;
+        let attention = self
+            .attention
+            .prepare(plan, cfg, &self.device, self.kernels)?;
         let d = cfg.dim();
         let rope = |x: Tensor, heads| -> Result<Tensor> {
             let x = x
@@ -187,7 +193,7 @@ impl Model {
             let v = hidden
                 .apply(&layer.v)?
                 .reshape((n, cfg.num_key_value_heads, d))?;
-            layer.cache.append(plan, &k, &v)?;
+            layer.cache.append(plan, &attention, &k, &v)?;
             let context = layer
                 .cache
                 .attend(&attention, &q)?
@@ -216,5 +222,23 @@ impl Model {
                 .apply(&self.head)?
                 .to_dtype(DType::F32)?,
         ))
+    }
+}
+
+#[cfg(all(test, feature = "flashinfer"))]
+impl Model {
+    pub(crate) fn snapshot(&self) -> Result<Vec<f32>> {
+        let mut kv = Vec::new();
+        for layer in &self.layers {
+            for tensor in [&layer.cache.k, &layer.cache.v] {
+                kv.extend(
+                    tensor
+                        .flatten_all()?
+                        .to_dtype(DType::F32)?
+                        .to_vec1::<f32>()?,
+                );
+            }
+        }
+        Ok(kv)
     }
 }

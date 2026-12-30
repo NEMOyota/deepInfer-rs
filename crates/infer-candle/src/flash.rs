@@ -1,11 +1,38 @@
 //! FP16, NHD, head dimension 64. Causal FA2 covers decode and chunked prefill.
 use super::attention::Cache;
-use candle_core::{Result, Storage, Tensor, cuda_backend::cudarc::driver::DevicePtr};
+use candle_core::{
+    Result, Storage, Tensor,
+    cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut},
+};
 use half::f16;
 use infer_core::BatchPlan;
 use std::ffi::{CStr, c_char, c_void};
 
+macro_rules! pointer {
+    ($stream:expr,$name:ident,$tensor:expr,$ty:ty) => {
+        let (storage, layout) = $tensor.storage_and_layout();
+        if !layout.is_contiguous() {
+            candle_core::bail!("non-contiguous FlashInfer buffer")
+        }
+        let Storage::Cuda(s) = &*storage else {
+            candle_core::bail!("expected CUDA storage")
+        };
+        let (base, _guard) = s.as_cuda_slice::<$ty>()?.device_ptr(&$stream);
+        let $name = base + (layout.start_offset() * size_of::<$ty>()) as u64;
+    };
+}
+
 unsafe extern "C" {
+    fn infer_scatter(
+        k: u64,
+        v: u64,
+        slots: u64,
+        pool: u64,
+        plane: usize,
+        rows: i32,
+        width: i32,
+        stream: *mut c_void,
+    ) -> *const c_char;
     fn infer_paged(
         q: u64,
         k: u64,
@@ -25,6 +52,7 @@ unsafe extern "C" {
 }
 pub(super) struct FlashPlan {
     metadata: Tensor,
+    slots: Option<Tensor>,
     batch: i32,
     indices: i32,
     tiles: i32,
@@ -38,6 +66,7 @@ impl FlashPlan {
         heads: usize,
         kv_heads: usize,
         device: &candle_core::Device,
+        kernels: crate::Kernels,
     ) -> Result<Self> {
         let to_i32 = |n: usize| i32::try_from(n).map_err(candle_core::Error::wrap);
         let mut qo = vec![0];
@@ -68,10 +97,25 @@ impl FlashPlan {
         let ni = to_i32(pages.len())?;
         let nt = to_i32(tiles.len())?;
         let zeros = vec![0; tiles.len()];
-        let meta = [qo, kv, last, pages, requests, tiles, zeros, vec![1]].concat();
+        let mut meta = [qo, kv, last, pages, requests, tiles, zeros, vec![1]].concat();
+        let offset = meta.len();
+        if kernels != crate::Kernels::Reference {
+            // Validation checked write frontiers and the generations of all pages.
+            for item in &plan.items {
+                for pos in item.start..item.start + item.tokens.len() {
+                    let page = item.pages[pos / plan.page_size].slot;
+                    meta.push(to_i32(page * plan.page_size + pos % plan.page_size)?);
+                }
+            }
+        }
         let n = meta.len();
         let metadata = Tensor::from_vec(meta, n, device)?;
         Ok(Self {
+            slots: if n > offset {
+                Some(metadata.narrow(0, offset, n - offset)?)
+            } else {
+                None
+            },
             metadata,
             batch: to_i32(plan.items.len())?,
             indices: ni,
@@ -81,30 +125,33 @@ impl FlashPlan {
             page_size: to_i32(plan.page_size)?,
         })
     }
+    pub(super) fn scatter(&self, pool: &Tensor, k: &Tensor, v: &Tensor) -> Result<()> {
+        let slots = self
+            .slots
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("missing slots".into()))?;
+        let rows = slots.dim(0)?;
+        let width = self.kv_heads as usize;
+        if k.dims() != [rows, width, 64]
+            || v.dims() != k.dims()
+            || pool.dims4()?.0 != 2
+            || pool.dims()[2..] != [width, 64]
+        {
+            candle_core::bail!("invalid scatter shape")
+        }
+        pool.inplace_op1(&Scatter { slots, k, v })
+    }
     pub(super) fn run(&self, cache: &Cache, q: &Tensor) -> Result<Tensor> {
         let meta = &self.metadata;
         let out = Tensor::zeros(q.shape(), q.dtype(), q.device())?;
         let stream = q.device().as_cuda_device()?.cuda_stream();
         // Each storage guard and cudarc event guard outlives the launch. All buffers use Candle's
         // stream, and only the new, private output is written by the kernel.
-        macro_rules! pointer {
-            ($name:ident,$tensor:expr,$ty:ty) => {
-                let (storage, layout) = $tensor.storage_and_layout();
-                if !layout.is_contiguous() {
-                    candle_core::bail!("non-contiguous FlashInfer buffer")
-                }
-                let Storage::Cuda(s) = &*storage else {
-                    candle_core::bail!("expected CUDA storage")
-                };
-                let (base, _guard) = s.as_cuda_slice::<$ty>()?.device_ptr(&stream);
-                let $name = base + (layout.start_offset() * size_of::<$ty>()) as u64;
-            };
-        }
-        pointer!(qp, q, f16);
-        pointer!(kp, cache.k, f16);
-        pointer!(vp, cache.v, f16);
-        pointer!(op, out, f16);
-        pointer!(mp, meta, i32);
+        pointer!(stream, qp, q, f16);
+        pointer!(stream, kp, cache.k, f16);
+        pointer!(stream, vp, cache.v, f16);
+        pointer!(stream, op, out, f16);
+        pointer!(stream, mp, meta, i32);
         let mut message = [0 as c_char; 512];
         // SAFETY: validated page indices, query lengths and contiguous FP16 buffers agree with
         // the native specialization. The metadata segments match native/paged.cu in order.
@@ -131,5 +178,58 @@ impl FlashPlan {
             candle_core::bail!("FlashInfer: {}", text.to_string_lossy())
         }
         Ok(out.clone())
+    }
+}
+
+struct Scatter<'a> {
+    slots: &'a Tensor,
+    k: &'a Tensor,
+    v: &'a Tensor,
+}
+
+impl candle_core::InplaceOp1 for Scatter<'_> {
+    fn name(&self) -> &'static str {
+        "infer-scatter"
+    }
+    fn cpu_fwd(&self, _: &mut candle_core::CpuStorage, _: &candle_core::Layout) -> Result<()> {
+        candle_core::bail!("CUDA only")
+    }
+    fn cuda_fwd(
+        &self,
+        pool: &mut candle_core::CudaStorage,
+        layout: &candle_core::Layout,
+    ) -> Result<()> {
+        if !layout.is_contiguous() || layout.start_offset() != 0 {
+            candle_core::bail!("expected full contiguous pool")
+        }
+        let stream = self.k.device().as_cuda_device()?.cuda_stream();
+        pointer!(stream, k, self.k, f16);
+        pointer!(stream, v, self.v, f16);
+        pointer!(stream, slots, self.slots, i32);
+        let (ptr, _write) = pool.as_cuda_slice_mut::<f16>()?.device_ptr_mut(&stream);
+        let rows = i32::try_from(self.slots.dim(0)?).map_err(candle_core::Error::wrap)?;
+        let width = i32::try_from(self.k.dim(1)? * 64).map_err(candle_core::Error::wrap)?;
+        // SAFETY: the private NHD pool is exclusively borrowed, slot ids were
+        // validated on admission, and every slice lives through the stream launch.
+        let err = unsafe {
+            infer_scatter(
+                k,
+                v,
+                slots,
+                ptr,
+                layout.shape().elem_count() / 2,
+                rows,
+                width,
+                stream.cu_stream().cast(),
+            )
+        };
+        if !err.is_null() {
+            // SAFETY: cudaGetErrorString returns a static NUL-terminated message.
+            candle_core::bail!(
+                "KV scatter: {}",
+                unsafe { CStr::from_ptr(err) }.to_string_lossy()
+            )
+        }
+        Ok(())
     }
 }

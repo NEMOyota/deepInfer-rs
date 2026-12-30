@@ -13,6 +13,15 @@ use std::{
     path::Path,
 };
 
+/// Select the paged CUDA implementation explicitly. The reference mode is always
+/// available for a same-binary A/B comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kernels {
+    #[default]
+    Reference,
+    Scatter,
+}
+
 pub struct CandleBackend {
     model: Model,
     page_size: usize,
@@ -31,6 +40,19 @@ impl CandleBackend {
         pages: usize,
         page_size: usize,
     ) -> Result<Self> {
+        Self::load_with_kernels(dir, device, attention, pages, page_size, Kernels::Reference)
+    }
+    pub fn load_with_kernels(
+        dir: &Path,
+        device: Device,
+        attention: Attention,
+        pages: usize,
+        page_size: usize,
+        kernels: Kernels,
+    ) -> Result<Self> {
+        if kernels != Kernels::Reference && attention != Attention::FlashInfer {
+            candle_core::bail!("device kernels require FlashInfer")
+        }
         let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
             .map_err(candle_core::Error::wrap)?;
         config.validate()?;
@@ -74,7 +96,7 @@ impl CandleBackend {
             dtype,
             &device,
         )?;
-        let model = Model::load(config, vb, pages, page_size, attention)?;
+        let model = Model::load(config, vb, pages, page_size, attention, kernels)?;
         Ok(Self {
             model,
             page_size,
@@ -216,3 +238,6 @@ impl Backend for CandleBackend {
         self.pending.take().into_iter().collect()
     }
 }
+
+#[cfg(all(test, feature = "flashinfer"))]
+mod device_tests;

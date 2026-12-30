@@ -16,6 +16,7 @@ impl Attention {
         plan: &'a BatchPlan,
         config: &crate::model::Config,
         dev: &Device,
+        kernels: crate::Kernels,
     ) -> Result<AttentionPlan<'a>> {
         match self {
             Self::Candle => Ok(AttentionPlan::Candle(plan)),
@@ -27,11 +28,12 @@ impl Attention {
                         config.num_attention_heads,
                         config.num_key_value_heads,
                         dev,
+                        kernels,
                     )?))
                 }
                 #[cfg(not(feature = "flashinfer"))]
                 {
-                    let _ = (config, dev);
+                    let _ = (config, dev, kernels);
                     candle_core::bail!("rebuild with the flashinfer feature")
                 }
             }
@@ -39,18 +41,55 @@ impl Attention {
     }
 }
 pub(crate) struct Cache {
+    #[cfg(feature = "flashinfer")]
+    pub pool: Option<Tensor>,
     pub k: Tensor,
     pub v: Tensor,
 }
 impl Cache {
-    pub fn new(rows: usize, heads: usize, dim: usize, dtype: DType, dev: &Device) -> Result<Self> {
+    pub fn new(
+        rows: usize,
+        heads: usize,
+        dim: usize,
+        dtype: DType,
+        dev: &Device,
+        kernels: crate::Kernels,
+    ) -> Result<Self> {
+        #[cfg(feature = "flashinfer")]
+        if kernels != crate::Kernels::Reference {
+            let pool = Tensor::zeros((2, rows, heads, dim), dtype, dev)?;
+            return Ok(Self {
+                k: pool.get(0)?,
+                v: pool.get(1)?,
+                pool: Some(pool),
+            });
+        }
+        #[cfg(not(feature = "flashinfer"))]
+        let _ = kernels;
         let shape = (rows, heads, dim);
         Ok(Self {
+            #[cfg(feature = "flashinfer")]
+            pool: None,
             k: Tensor::zeros(shape, dtype, dev)?,
             v: Tensor::zeros(shape, dtype, dev)?,
         })
     }
-    pub fn append(&self, plan: &BatchPlan, k: &Tensor, v: &Tensor) -> Result<()> {
+    pub fn append(
+        &self,
+        plan: &BatchPlan,
+        prepared: &AttentionPlan<'_>,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        #[cfg(feature = "flashinfer")]
+        if let Some(pool) = &self.pool {
+            let AttentionPlan::Flash(f) = prepared else {
+                candle_core::bail!("missing device slot map")
+            };
+            return f.scatter(pool, k, v);
+        }
+        #[cfg(not(feature = "flashinfer"))]
+        let _ = prepared;
         let mut base = 0;
         for item in &plan.items {
             let mut done = 0;
