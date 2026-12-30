@@ -55,7 +55,7 @@ def read(root, plan):
     return out
 
 
-def paired(a, b, forks):
+def paired(a, b, forks, eos=None):
     p = json.loads((a / "plan.json").read_text())
     if p != json.loads((b / "plan.json").read_text()):
         raise ValueError(f"different plans in {a} and {b}")
@@ -66,6 +66,7 @@ def paired(a, b, forks):
         raise ValueError("different case, round, seed or slot")
     counts = Counter()
     diffs = Counter()
+    after = Counter()
     for key, x in left.items():
         case, run, seed, i = key
         y = right[key]
@@ -73,11 +74,19 @@ def paired(a, b, forks):
         if x != y:
             diffs[case] += 1
             t = next(t for t, (u, v) in enumerate(zip(x, y, strict=True)) if u != v)
+            # The entire history before t matches, including any shared EOS.
+            # A mismatch AT the first EOS is still a visible difference.
+            past = eos is not None and eos in x[:t]
+            after[case] += past
             if forks:
-                yield [a.name, b.name, case, run, seed, i, t, x[t], y[t]]
+                yield [a.name, b.name, case, run, seed, i, t, x[t], y[t]] + (
+                    [past] if eos is not None else []
+                )
     if not forks:
         for case, n in counts.items():
-            yield [a.name, b.name, case, n, diffs[case]]
+            yield [a.name, b.name, case, n, diffs[case]] + (
+                [after[case]] if eos is not None else []
+            )
 
 
 if __name__ == "__main__":
@@ -87,6 +96,11 @@ if __name__ == "__main__":
         "--forks",
         action="store_true",
         help="Emit only first mismatches (zero-based slots and token offsets)",
+    )
+    parser.add_argument(
+        "--eos",
+        type=int,
+        help="Count first differences after a common EOS for fixed-length runs. No rows are dropped.",
     )
     args = parser.parse_args()
     if len(args.runs) % 2:
@@ -99,6 +113,7 @@ if __name__ == "__main__":
             if args.forks
             else ["requests", "different"]
         )
+        + (["after_shared_eos"] if args.eos is not None else [])
     )
     for a, b in zip(args.runs[::2], args.runs[1::2], strict=True):
-        writer.writerows(paired(a, b, args.forks))
+        writer.writerows(paired(a, b, args.forks, args.eos))
