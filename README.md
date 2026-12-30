@@ -1,6 +1,10 @@
 # deepInfer-rs
 
-Rust 控制与资源管理原型。Engine 单线程拥有请求、批次和资源账本。后端通过 submit/poll 确认设备访问结束。CPU 上的确定性模拟器逐位置读写分页 token，并从完整历史生成校验用 token。模拟报告以 logical ticks 计时。真实 Qwen2 后端和运行方法见下方 B10。
+Rust 推理引擎，支持 Qwen2、Qwen3 的分页 KV、分块 Prefill、CUDA Graph 解码，以及单机 TP 和 DP。CPU 模拟器用于验证调度与资源生命周期，真实推理走 Candle 与自定义 CUDA 算子。
+
+[CUDA 构建、并行部署与数值核对](docs/cuda.md) · [设备实验](docs/sm86-results.md)
+
+在 4 张 RTX 3080 20 GiB 上，8B Q8_0 文本模型的单请求吞吐以 TP4 最高，并发 32 以 DP4 最高。测试使用引擎内的固定请求计划。网络开销、输入长度与模型配置都会改变结果。
 
 ## 本地验收
 
@@ -42,7 +46,7 @@ done
 | https://github.com/NEMOyota/mini-vllm-rs-reference | f489d4294e7f8667cf2d53f9866a2c1886a45f30 |
 | https://github.com/NEMOyota/Strata | 9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e |
 
-B10 接入 Candle Qwen2 和 FlashInfer 分页 attention。Qwen2.5-0.5B 属于 dense 模型。B11 在真实后端上测量同步基线和异步重叠，B12 根据瓶颈选择设备优化。
+Qwen2.5-0.5B、Qwen3-4B 和 MiniCPM-o 4.5 的 Qwen3 文本主干已完成真机测试。具体权重、并行度、观测范围见设备实验。
 
 
 ## H01 混合执行
@@ -66,7 +70,7 @@ GPU 与 hybrid 需要显式传入 `--simulate`。预取消融使用 `--prefetch-
 
 ## B10 · Qwen2、Candle 与 FlashInfer
 
-`infer-cli model` 使用同一个 Engine、调度器、前缀索引和页面 lease。真实后端从 Hugging Face 格式的 `config.json` 和单个 `model.safetensors` 加载 dense Qwen2，接受 token ID，逐请求输出贪心生成结果。默认在 CPU 以 FP32 执行。每项的 TTFT 和吞吐尚待真实设备基准测量。
+`infer-cli model` 使用同一个 Engine、调度器、前缀索引和页面 lease。模型加载器支持 HF 单文件或分片 Safetensors，也支持已验证的 Qwen3 Q8_0 GGUF 文本权重。此入口接受 Token ID，默认在 CPU 上以 FP32 贪心生成。
 
 ```sh
 cargo run -p infer-cli -- model --weights crates/infer-candle/tests/fixtures/tiny \
@@ -80,9 +84,9 @@ cargo test -p infer-candle --test oracle
 |---|---|---|
 | Candle CPU | FP32 | 按块表取页，按请求拼接有效 K/V，执行带因果 mask 的 GQA |
 | Candle CUDA | FP16 | 与 CPU 相同的分页存储与拼接逻辑，使用 CUDA 张量算子 |
-| Candle CUDA + FlashInfer | FP16，head_dim=64 | 直接传入 Candle 的设备缓冲区、真实块表和每个请求的末页长度，单个批次使用 causal FA2 kernel 覆盖 prefill 与 decode |
+| Candle CUDA + FlashInfer | FP16，head_dim=64/128 | 直接传入 Candle 的设备缓冲区、真实块表和每个请求的末页长度，单个批次使用 causal FA2 kernel 覆盖 prefill 与 decode |
 
-FlashInfer 接口使用 v0.2.5 的 C++ 模板，固定 tile 大小，每个 batch 的设备索引表在各层复用。它采用完整上下文和标准 RoPE。Qwen2.5-0.5B 的 head_dim 为 64。当前模型入口支持单卡 dense Qwen2、贪心采样和预分词输入。H01 的专家路由继续使用模拟入口。
+FlashInfer 接口使用 v0.2.5 的 C++ 模板，支持按批次选择 tile 大小，每个 batch 的设备索引表在各层复用。它采用完整上下文和标准 RoPE。Qwen2.5-0.5B 的 head_dim 为 64。设备示例支持单卡、TP 和独立副本。H01 的专家路由继续使用模拟入口。
 
 ### CUDA 构建与验证
 
@@ -116,4 +120,4 @@ cargo test -p infer-candle --test oracle public_checkpoint -- --ignored
 
 依赖版本由 Cargo.lock 固定。Candle 为 0.11.1（MIT 或 Apache-2.0），FlashInfer 源码依赖为 592b110a78725e034daf3a3c978053e7dae92e5c（Apache-2.0）。原生适配器调用该版本的头文件，参考权重与运行时依赖分别由各自项目提供。
 
-本次本地验收使用 Rust 1.98.0。tiny Qwen2 的 CPU FP32 全词表 logits 对照中，最大绝对误差为 3.3e-7。CUDA 13.1 工具链完成 SM86 的 Candle 和 FlashInfer 编译、链接；链接使用 CUDA driver stub。当前机器没有 NVIDIA GPU，CUDA/FlashInfer 的设备数值和性能测试待实机运行。官方 0.5B 权重的 Hugging Face CDN 下载受当前网络策略限制，本次 CPU 数值结论对应仓库内的 tiny 权重。
+tiny Qwen2 的 CPU FP32 全词表 logits 对照最大绝对误差为 3.3e-7。真机结果按模型、精度与拓扑单独记录。
