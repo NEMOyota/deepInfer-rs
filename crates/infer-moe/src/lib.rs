@@ -6,3 +6,4 @@ pub use partition::{ExpertShape, Partition};
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod qwen4;

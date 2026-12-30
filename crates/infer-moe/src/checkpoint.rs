@@ -49,6 +49,14 @@ impl Weight {
     pub fn read(&self) -> Result<Vec<u8>> {
         self.range(0..self.bytes)
     }
+    pub fn read_row(&self, i: usize, out: &mut [u8]) -> Result<()> {
+        if self.shape.len() != 2 || i >= self.shape[0] || out.len() != self.bytes / self.shape[0] {
+            candle_core::bail!("invalid matrix row or destination size")
+        }
+        self.file
+            .read_exact_at(out, self.offset + (i * out.len()) as u64)?;
+        Ok(())
+    }
     pub fn row(&self, i: usize) -> Result<Vec<u8>> {
         if self.shape.len() != 2 || i >= self.shape[0] {
             candle_core::bail!("invalid matrix row {i}")
