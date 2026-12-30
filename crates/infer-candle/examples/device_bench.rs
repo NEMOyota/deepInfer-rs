@@ -109,7 +109,9 @@ fn burst(
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, dir, backend, plan, repeats] = args.as_slice() else {
-        return Err("usage: device_bench WEIGHTS cpu|cuda|flash|scatter PLAN.json REPEATS".into());
+        return Err(
+            "usage: device_bench WEIGHTS cpu|cuda|flash|scatter|rotary PLAN.json REPEATS".into(),
+        );
     };
     let repeats: usize = repeats.parse()?;
     let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(plan)?)?;
@@ -119,7 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (device, attention) = match backend.as_str() {
         "cpu" => (Device::Cpu, Attention::Candle),
         "cuda" => (Device::new_cuda(0)?, Attention::Candle),
-        "flash" | "scatter" => (Device::new_cuda(0)?, Attention::FlashInfer),
+        "flash" | "scatter" | "rotary" => (Device::new_cuda(0)?, Attention::FlashInfer),
         _ => return Err("invalid backend".into()),
     };
     let model = CandleBackend::load_with_kernels(
@@ -128,7 +130,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         attention,
         pages,
         size,
-        if backend == "scatter" {
+        if backend == "rotary" {
+            infer_candle::Kernels::Rotary
+        } else if backend == "scatter" {
             infer_candle::Kernels::Scatter
         } else {
             infer_candle::Kernels::Reference

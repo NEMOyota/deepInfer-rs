@@ -188,12 +188,24 @@ impl Model {
         let mut x = Tensor::from_vec(ids, n, &self.device)?.apply(&self.embed)?;
         for layer in &self.layers {
             let hidden = x.apply(&layer.input)?;
-            let q = rope(hidden.apply(&layer.q)?, cfg.num_attention_heads)?;
-            let k = rope(hidden.apply(&layer.k)?, cfg.num_key_value_heads)?;
-            let v = hidden
-                .apply(&layer.v)?
-                .reshape((n, cfg.num_key_value_heads, d))?;
-            layer.cache.append(plan, &attention, &k, &v)?;
+            let (q, k, v) = (
+                hidden.apply(&layer.q)?,
+                hidden.apply(&layer.k)?,
+                hidden.apply(&layer.v)?,
+            );
+            let q = match &attention {
+                #[cfg(feature = "flashinfer")]
+                crate::attention::AttentionPlan::Flash(f) if self.kernels == Kernels::Rotary => {
+                    f.rotary(&layer.cache, [&q, &k, &v], [&cos, &sin])?
+                }
+                _ => {
+                    let q = rope(q, cfg.num_attention_heads)?;
+                    let k = rope(k, cfg.num_key_value_heads)?;
+                    let v = v.reshape((n, cfg.num_key_value_heads, d))?;
+                    layer.cache.append(plan, &attention, &k, &v)?;
+                    q
+                }
+            };
             let context = layer
                 .cache
                 .attend(&attention, &q)?

@@ -22,6 +22,7 @@ macro_rules! pointer {
     };
 }
 
+mod rotary;
 unsafe extern "C" {
     fn infer_scatter(
         k: u64,

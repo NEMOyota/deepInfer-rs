@@ -20,6 +20,7 @@ pub enum Kernels {
     #[default]
     Reference,
     Scatter,
+    Rotary,
 }
 
 pub struct CandleBackend {

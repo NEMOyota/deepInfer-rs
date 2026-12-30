@@ -128,3 +128,9 @@ fn compare(kernels: Kernels, kv_limit: f32, logit_limit: f32) {
 fn scatter_matches_paged_reference() {
     compare(Kernels::Scatter, 0., 0.)
 }
+
+#[test]
+#[ignore = "SM80+, set QWEN_DIR for the public checkpoint"]
+fn rotary_matches_paged_reference() {
+    compare(Kernels::Rotary, 0., 0.)
+}
