@@ -23,6 +23,8 @@ macro_rules! pointer {
 }
 
 mod project;
+#[cfg(feature = "parallel")]
+pub(crate) mod select;
 pub(crate) use project::project;
 mod rotary;
 mod swiglu;

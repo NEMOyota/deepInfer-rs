@@ -22,7 +22,10 @@ pub fn load(
     };
     let (projection, mode) = match mode.strip_suffix("-f32") {
         Some(mode) => (infer_candle::Projection::Float, mode),
-        None => (infer_candle::Projection::Model, mode),
+        None => match mode.strip_suffix("-shard") {
+            Some(mode) => (infer_candle::Projection::Sharded, mode),
+            None => (infer_candle::Projection::Model, mode),
+        },
     };
     let (kernels, graphs) = match mode {
         "cpu" | "cuda" | "flash" => (Kernels::Reference, vec![]),

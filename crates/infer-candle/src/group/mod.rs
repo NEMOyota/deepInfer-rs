@@ -229,7 +229,7 @@ impl GroupBackend {
                     kernels: cfg.kernels,
                     projection: cfg.projection,
                     graphs: cfg.graphs.clone(),
-                    collect_logits: rank == 0 && cfg.collect_logits,
+                    collect_logits: cfg.collect_logits,
                 },
                 tx.clone(),
             )?);

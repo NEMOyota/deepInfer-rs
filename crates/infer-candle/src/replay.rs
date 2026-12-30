@@ -78,7 +78,7 @@ impl Replay {
                 pos,
                 ends,
                 attention: AttentionPlan::Flash(flash),
-                logits: Tensor::zeros((n, cfg.vocab_size), DType::F32, d)?,
+                logits: Tensor::zeros((n, m.score_columns()), DType::F32, d)?,
             };
             let _cache = d.as_cuda_device()?.enable_cuda_graph_htod_cache();
             let output = frame.run(m, p)?;

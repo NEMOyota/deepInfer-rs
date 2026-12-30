@@ -44,6 +44,8 @@ pub enum Projection {
     Model,
     /// CUDA GemmEx emits FP32 logits directly from FP16 operands.
     Float,
+    /// Per-rank FP32 scores and a global (score, token) maximum for greedy TP.
+    Sharded,
 }
 
 pub struct CandleBackend {
@@ -167,6 +169,9 @@ impl CandleBackend {
             if self.replay.is_some() {
                 candle_core::bail!("set the projection before graph setup")
             }
+        }
+        if policy == Projection::Sharded {
+            candle_core::bail!("sharded vocabulary requires GroupConfig")
         }
         if policy == Projection::Float
             && (!cfg!(feature = "flashinfer") || self.attention != Attention::FlashInfer)
@@ -296,6 +301,15 @@ impl CandleBackend {
     fn execute(&mut self, p: &BatchPlan) -> Result<Vec<ItemCompletion>> {
         self.logits = self.forward(p)?;
         let sampled = match &self.logits {
+            #[cfg(feature = "parallel")]
+            Some(rows) if self.model.projection == Projection::Sharded => {
+                let comm = self.model.parallel.comm.as_ref();
+                let ids = flash::select::pick(rows, comm)?;
+                if let Some(comm) = comm.filter(|_| self.model.parallel.collect_logits) {
+                    self.logits = Some(flash::select::gather(rows, comm)?);
+                }
+                ids
+            }
             Some(rows) => rows.argmax(1)?.to_vec1::<u32>()?,
             None => vec![],
         };

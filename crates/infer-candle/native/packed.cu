@@ -98,3 +98,58 @@ extern "C" const char* infer_swiglu(uint64_t gate, uint64_t up, uint64_t out, si
   const auto err = cudaGetLastError();
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }
+
+namespace {
+// Ordered finite IEEE scores in the high word, complemented vocabulary ID
+// in the low word. Integer max resolves ties to the lowest global token ID.
+// Reserve UINT64_MAX for any invalid logit so one bad lane fails every rank.
+__device__ __forceinline__ unsigned long long score_key(float score, unsigned int token) {
+  if (!isfinite(score)) return ~0ull;
+  const uint32_t raw = score == 0.f ? 0u : __float_as_uint(score);
+  const uint32_t ordered = (raw & 0x80000000u) ? ~raw : (raw ^ 0x80000000u);
+  return (static_cast<unsigned long long>(ordered) << 32) | ~token;
+}
+
+__device__ __forceinline__ unsigned long long best_in_warp(unsigned long long x) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    const auto other = __shfl_xor_sync(0xffffffff, x, d);
+    x = x > other ? x : other;
+  }
+  return x;
+}
+
+__global__ void best_vocab(const float* __restrict__ scores,
+                           unsigned long long* __restrict__ result,
+                           int width, unsigned int first) {
+  constexpr int stride = 256;
+  const size_t row = blockIdx.y;
+  const size_t col = static_cast<size_t>(blockIdx.x) * (4 * stride) + threadIdx.x;
+  unsigned long long key = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const size_t index = col + j * stride;
+    if (index < width) {
+      auto k = score_key(scores[row * width + index], first + static_cast<unsigned>(index));
+      key = key > k ? key : k;
+    }
+  }
+  key = best_in_warp(key);
+  __shared__ unsigned long long winners[8];
+  if (!(threadIdx.x & 31)) winners[threadIdx.x >> 5] = key;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    key = best_in_warp(threadIdx.x < 8 ? winners[threadIdx.x] : 0ull);
+    if (!threadIdx.x) atomicMax(result + row, key);
+  }
+}
+} // namespace
+
+extern "C" const char* infer_best_vocab(uint64_t scores, uint64_t out, int rows, int width,
+                                        unsigned int first, cudaStream_t stream) {
+  const dim3 blocks((static_cast<unsigned>(width) + 1023) / 1024, rows);
+  best_vocab<<<blocks, 256, 0, stream>>>(reinterpret_cast<const float*>(scores),
+      reinterpret_cast<unsigned long long*>(out), width, first);
+  const auto status = cudaGetLastError();
+  return status == cudaSuccess ? nullptr : cudaGetErrorString(status);
+}

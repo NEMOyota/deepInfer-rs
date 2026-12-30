@@ -94,7 +94,7 @@ pub struct Model {
     sin: Tensor,
     attention: Attention,
     kernels: Kernels,
-    parallel: Parallel,
+    pub(crate) parallel: Parallel,
 }
 impl Model {
     pub fn load(
@@ -126,7 +126,17 @@ impl Model {
         let base = vb.pp("model");
         let embed = embedding(config.vocab_size, h, base.pp("embed_tokens"))?;
         let norm = rms_norm(h, config.rms_norm_eps, base.pp("norm"))?;
-        let head = if config.tie_word_embeddings {
+        let projection = parallel.projection;
+        let head = if projection == crate::Projection::Sharded {
+            let (rank, world) = parallel.rank_world();
+            let split = crate::shard::Partition::new(world, rank, config.vocab_size)?;
+            if config.tie_word_embeddings {
+                let n = config.vocab_size / world;
+                Linear::new(embed.embeddings().narrow(0, rank * n, n)?, None)
+            } else {
+                split.column(vb.pp("lm_head"), h, config.vocab_size, false)?
+            }
+        } else if config.tie_word_embeddings {
             Linear::new(embed.embeddings().clone(), None)
         } else {
             linear_no_bias(h, config.vocab_size, vb.pp("lm_head"))?
@@ -177,7 +187,7 @@ impl Model {
             embed,
             norm,
             head,
-            projection: crate::Projection::Model,
+            projection,
             layers,
             cos,
             sin,
@@ -185,6 +195,10 @@ impl Model {
             kernels,
             parallel,
         })
+    }
+    #[cfg(feature = "flashinfer")]
+    pub(crate) fn score_columns(&self) -> usize {
+        self.head.weight().dims()[0]
     }
     #[cfg(feature = "flashinfer")]
     pub(crate) fn kernel_mode(&self) -> Kernels {
@@ -304,7 +318,7 @@ impl Model {
         let Some(idx) = indices else { return Ok(None) };
         let output = x.index_select(idx, 0)?.apply(&self.norm)?;
         #[cfg(feature = "flashinfer")]
-        if self.projection == crate::Projection::Float {
+        if self.projection != crate::Projection::Model {
             return crate::flash::project(&output, self.head.weight()).map(Some);
         }
         output.apply(&self.head)?.to_dtype(DType::F32).map(Some)

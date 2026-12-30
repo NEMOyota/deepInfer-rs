@@ -99,12 +99,15 @@ pub(crate) struct Layout {
 
 #[derive(Default)]
 pub(crate) struct Parallel {
+    pub projection: crate::Projection,
+    #[cfg(feature = "parallel")]
+    pub collect_logits: bool,
     #[cfg(feature = "parallel")]
     pub comm: Option<cudarc::nccl::Comm>,
 }
 
 impl Parallel {
-    fn rank_world(&self) -> (usize, usize) {
+    pub(crate) fn rank_world(&self) -> (usize, usize) {
         #[cfg(feature = "parallel")]
         if let Some(comm) = &self.comm {
             return (comm.rank(), comm.world_size());

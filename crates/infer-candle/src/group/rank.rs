@@ -48,9 +48,12 @@ fn run(socket: &mut UnixStream) -> Result<(), Box<dyn Error>> {
         init.pages,
         init.page_size,
         init.kernels,
-        Parallel { comm },
-    )?
-    .with_projection(init.projection)?;
+        Parallel {
+            comm,
+            projection: init.projection,
+            collect_logits: init.collect_logits,
+        },
+    )?;
     if !init.graphs.is_empty() {
         backend = backend.with_decode_graphs(&init.graphs)?;
     }
@@ -83,7 +86,7 @@ fn run(socket: &mut UnixStream) -> Result<(), Box<dyn Error>> {
             return Err("malformed rank result".into());
         }
         let samples: Vec<_> = result.into_iter().filter_map(|r| r.token).collect();
-        let logit_rows = if init.collect_logits {
+        let logit_rows = if init.collect_logits && init.rank == 0 {
             samples.len()
         } else {
             0
