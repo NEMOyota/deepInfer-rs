@@ -1,11 +1,11 @@
 //! Engine-visible timings. A case is one simultaneous burst, with EOS and prefix reuse off.
 //! Encode prompts deterministically before starting the clock. Do no I/O inside a window.
-use candle_core::Device;
-use infer_candle::{Attention, CandleBackend};
+mod common;
+use infer_candle::CandleBackend;
 use infer_core::{Engine, EventKind, FinishReason, Limits, Request, RequestState};
 use serde::Deserialize;
 use serde_json::json;
-use std::{env, error::Error, path::Path, time::Instant};
+use std::{env, error::Error, time::Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,32 +124,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first = cases.first().ok_or("empty plan")?;
     let size = 16;
     let pages = 2048;
-    let (device, attention) = match backend.as_str() {
-        "cpu" => (Device::Cpu, Attention::Candle),
-        "cuda" => (Device::new_cuda(0)?, Attention::Candle),
-        "graph" => (Device::new_cuda(0)?, Attention::FlashInfer),
-        "flash" | "scatter" | "rotary" => (Device::new_cuda(0)?, Attention::FlashInfer),
-        _ => return Err("invalid backend".into()),
-    };
-    let model = CandleBackend::load_with_kernels(
-        Path::new(dir),
-        device,
-        attention,
-        pages,
-        size,
-        if backend == "rotary" || backend == "graph" {
-            infer_candle::Kernels::Rotary
-        } else if backend == "scatter" {
-            infer_candle::Kernels::Scatter
-        } else {
-            infer_candle::Kernels::Reference
-        },
-    )?;
-    let model = if backend == "graph" {
-        model.with_decode_graphs(&[1, 2, 4, 8, 16, 32, 64, 128])?
-    } else {
-        model
-    };
+    let model = common::load(dir, backend, pages, size)?;
     let mut engine = Engine::with_limits(
         model,
         Limits {
