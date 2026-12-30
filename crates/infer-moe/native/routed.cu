@@ -169,16 +169,33 @@ __global__ void grouped6(Matrix W, Matrix U, const uint2* __restrict__ x, half* 
     }
   }
 }
-__global__ void reduce(const int* ids, const float* weight, const half* data, float* out, int m,
-                       int top, int n, int experts, int base) {
-  int j = threadIdx.x + blockIdx.x * blockDim.x;
-  if (j >= m * n) return;
-  int row = j / n;
-  float total = 0;
+// The local sum stays in FP32. Optionally convert it in the final store,
+// avoiding a separate read+convert launch before NCCL.
+__global__ void reduce(const int* ids, const float* weight, const half2* data, void* out, int top,
+                       int pairs, int experts, int base, float scale) {
+  const int col = threadIdx.x + blockIdx.x * blockDim.x;
+  if (col >= pairs) return;
+  int row = blockIdx.y;
+  float2 total = {};
   for (int a = row * top; a < row * top + top; a++) {
-    if (u32(ids[a] - base) < experts) total += __half2float(data[a * n + (j % n)]) * weight[a];
+    if (u32(ids[a] - base) < experts) {
+      float2 v = __half22float2(data[a * pairs + col]);
+      total.x += v.x * weight[a];
+      total.y += v.y * weight[a];
+    }
   }
-  out[j] = total;
+  int j = row * pairs + col;
+  if (scale == 0.f)
+    static_cast<float2*>(out)[j] = total;
+  else
+    static_cast<half2*>(out)[j] = __floats2half2_rn(total.x * scale, total.y * scale);
+}
+__global__ void expand6(const half2* x, float2* out, int pairs, float gain) {
+  int j = threadIdx.x + blockIdx.x * blockDim.x;
+  if (j < pairs) {
+    float2 v = __half22float2(x[j]);
+    out[j] = make_float2(v.x * gain, v.y * gain);
+  }
 }
 Matrix matrix(const u32* data, int size) {
   return {data, data + size / 8, reinterpret_cast<const half2*>(data + size / 8 + size / 16)};
@@ -197,8 +214,8 @@ extern "C" int infer_six_pack(const u8* src, u32* dst, int experts, int n, int k
 }
 extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, const half* x,
                              const int* ids, const float* prob, int* work, half* mid, half* outputs,
-                             float* y, int m, int h, int d, int top, int experts, int base,
-                             int grouped, cudaStream_t stream) {
+                             void* y, int m, int h, int d, int top, int experts, int base,
+                             int grouped, float scale, cudaStream_t stream) {
   const int total = m * top, weights = experts * h * d;
   Task* tasks = reinterpret_cast<Task*>(work + 1);
   static_assert(sizeof(Task) == 9 * sizeof(int));
@@ -226,6 +243,13 @@ extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, co
     grouped6<4, false><<<dim3(h / 16, cap), 128, 0, stream>>>(c, c, tmp, outputs, d / 16, h, 1,
                                                               experts, base, count, tasks, ids);
   }
-  reduce<<<(m * h + 255) / 256, 256, 0, stream>>>(ids, prob, outputs, y, m, top, h, experts, base);
+  reduce<<<dim3((h / 2 + 255) / 256, m), 256, 0, stream>>>(
+      ids, prob, reinterpret_cast<const half2*>(outputs), y, top, h / 2, experts, base, scale);
+  return cudaGetLastError();
+}
+
+extern "C" int infer_six_expand(const half2* x, float2* y, int count, float gain,
+                                cudaStream_t stream) {
+  expand6<<<(count / 2 + 255) / 256, 256, 0, stream>>>(x, y, count / 2, gain);
   return cudaGetLastError();
 }

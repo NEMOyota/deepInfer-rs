@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub use cudarc::nccl::Id;
 mod route;
-pub use route::{Dispatch, Experts, Frame};
+pub use route::{Dispatch, Experts, Frame, Reduction};
 
 fn check(rc: i32) -> Result<()> {
     if rc != 0 {
@@ -67,7 +67,7 @@ impl Rank {
     pub fn partition(&self) -> &Partition {
         &self.part
     }
-    fn sum(&self, v: &mut CudaSlice<f32>) -> Result<()> {
+    fn sum<T: cudarc::nccl::NcclType>(&self, v: &mut CudaSlice<T>) -> Result<()> {
         if let Some(c) = &self.comm {
             c.all_reduce_in_place(v, &ReduceOp::Sum)
                 .map_err(collective)?;

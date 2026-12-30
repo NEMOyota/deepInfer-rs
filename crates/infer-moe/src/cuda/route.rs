@@ -31,8 +31,25 @@ unsafe extern "C" {
         experts: i32,
         base: i32,
         grouped: i32,
+        scale: f32,
         stream: *mut c_void,
     ) -> i32;
+    fn infer_six_expand(x: u64, y: u64, count: i32, gain: f32, stream: *mut c_void) -> i32;
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum Reduction {
+    /// Preserve the local FP32 sum through the collective.
+    #[default]
+    F32,
+    /// Reduce FP16 partial sums. Opt-in because the addition order and
+    /// precision can affect the next router decision.
+    ScaledF16,
+}
+
+struct Packet {
+    buffer: CudaSlice<f16>,
+    gain: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +128,14 @@ impl<'r> Experts<'r> {
         })
     }
     pub fn frame(&self, rows: usize, dispatch: Dispatch) -> Result<Frame<'_, 'r>> {
+        self.frame_with_reduction(rows, dispatch, Reduction::F32)
+    }
+    pub fn frame_with_reduction(
+        &self,
+        rows: usize,
+        dispatch: Dispatch,
+        reduction: Reduction,
+    ) -> Result<Frame<'_, 'r>> {
         let p = &self.rank.part;
         let s = p.shape();
         let count = product(&[rows, s.top])?;
@@ -142,6 +167,24 @@ impl<'r> Experts<'r> {
             outputs: stream
                 .alloc_zeros(product(&[count, h])?)
                 .map_err(Error::wrap)?,
+            packet: match reduction {
+                Reduction::F32 => None,
+                Reduction::ScaledF16 => {
+                    let tp = s.intermediate / d;
+                    let world = tp * (s.experts / p.experts().len());
+                    if !(2..=16).contains(&world) {
+                        candle_core::bail!("FP16 reduction requires 2 to 16 ranks")
+                    }
+                    // Each expert contributes on tp ranks. With nonnegative
+                    // normalized weights, the sum of finite half outputs
+                    // is bounded by tp * HALF_MAX. Leave a factor of two
+                    // for rounding and avoid scaling down for EP partitions.
+                    Some(Packet {
+                        buffer: stream.alloc_zeros(dest).map_err(Error::wrap)?,
+                        gain: (2 * tp.next_power_of_two()) as f32,
+                    })
+                }
+            },
             y: stream.alloc_zeros(dest).map_err(Error::wrap)?,
         })
     }
@@ -168,6 +211,7 @@ pub struct Frame<'a, 'r> {
     work: CudaSlice<i32>,
     mid: CudaSlice<f16>,
     outputs: CudaSlice<f16>,
+    packet: Option<Packet>,
     y: CudaSlice<f32>,
 }
 impl Frame<'_, '_> {
@@ -181,6 +225,10 @@ impl Frame<'_, '_> {
             || ids.iter().any(|&i| (i as usize) >= s.experts)
             || input.iter().any(|x| !x.is_finite())
             || prob.iter().any(|v| !v.is_finite() || *v < 0.)
+            || (self.packet.is_some()
+                && prob
+                    .chunks_exact(s.top)
+                    .any(|v| v.iter().sum::<f32>() > 1.001))
         {
             candle_core::bail!("invalid input or route")
         }
@@ -207,7 +255,11 @@ impl Frame<'_, '_> {
             let (work, _w) = self.work.device_ptr_mut(st);
             let (mid, _m) = self.mid.device_ptr_mut(st);
             let (outputs, _o) = self.outputs.device_ptr_mut(st);
-            let (y, _y) = self.y.device_ptr_mut(st);
+            let (dest, scale) = match &mut self.packet {
+                Some(p) => (p.buffer.device_ptr_mut(st), p.gain.recip()),
+                None => (self.y.device_ptr_mut(st), 0.),
+            };
+            let (y, _y) = dest;
             // SAFETY: the frame allocates a task and both scratch rows per
             // route, the grid is checked at construction and offsets are local.
             check(unsafe {
@@ -229,11 +281,20 @@ impl Frame<'_, '_> {
                     part.experts().len() as _,
                     part.experts().start as _,
                     self.grouped as _,
+                    scale,
                     st.cu_stream().cast(),
                 )
             })?;
         }
-        rank.sum(&mut self.y)
+        let Some(packet) = &mut self.packet else {
+            return rank.sum(&mut self.y);
+        };
+        rank.sum(&mut packet.buffer)?;
+        let n = self.y.len();
+        let (wire, _read) = packet.buffer.device_ptr(st);
+        let (out, _write) = self.y.device_ptr_mut(st);
+        // SAFETY: buffers have the same checked length, and hidden is a multiple of 256.
+        check(unsafe { infer_six_expand(wire, out, n as _, packet.gain, st.cu_stream().cast()) })
     }
     pub fn run(&mut self) -> Result<()> {
         if self.state == State::Empty {

@@ -9,7 +9,7 @@ use candle_core::{
 use half::f16;
 use infer_moe::{
     checkpoint::Checkpoint,
-    cuda::{Dispatch, Experts, Rank},
+    cuda::{Dispatch, Experts, Rank, Reduction},
 };
 use tempfile::NamedTempFile;
 const H: usize = 256;
@@ -98,6 +98,11 @@ fn route_regroup_capture_and_refresh() -> Result<()> {
     let gpu = Rank::new(0, db.shape()?.partition(1, 1, 0)?, None)?;
     let experts = Experts::load(&gpu, &db, 0)?;
     assert!(experts.frame(0, Dispatch::Auto).is_err());
+    assert!(
+        experts
+            .frame_with_reduction(1, Dispatch::Auto, Reduction::ScaledF16)
+            .is_err()
+    );
     assert!(experts.frame(4096 / K + 1, Dispatch::Auto).is_err());
     for m in [2, 7, 8, 9, 129, 2048] {
         let x: Vec<_> = (0..m * H)
@@ -134,6 +139,47 @@ fn route_regroup_capture_and_refresh() -> Result<()> {
         let mut inf = p;
         inf[0] = f32::NAN;
         assert!(b.upload(&x, &ids, &inf).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "two SM80+ GPUs and NCCL"]
+fn scaled_sum_preserves_expert_and_channel_partitions() -> Result<()> {
+    let (file, weights) = fixture()?;
+    let m = 33;
+    let db = &Checkpoint::open(&[file.path()])?;
+    let x: Vec<_> = (0..m * H)
+        .map(|i| f16::from_f32((i % 29) as f32 / 15. - 1.))
+        .collect();
+    let p = [0.375, 0.625].repeat(m);
+    let ids: Vec<_> = (0..m * K).map(|i| ((i + i / 5) % E) as i32).collect();
+    let run = |gpu: &Rank| -> Result<Vec<f32>> {
+        let layer = Experts::load(gpu, db, 0)?;
+        let mut frame = layer.frame_with_reduction(m, Dispatch::Auto, Reduction::ScaledF16)?;
+        assert!(frame.upload(&x, &ids, &vec![1.; m * K]).is_err());
+        assert!(frame.run().is_err());
+        frame.upload(&x, &ids, &p)?;
+        frame.run()?;
+        let eager = frame.download()?;
+        frame.capture()?;
+        frame.run()?;
+        assert_eq!(frame.download()?, eager);
+        Ok(eager)
+    };
+    for (ep, tp) in [(1, 2), (2, 1)] {
+        let id = Rank::id()?;
+        let results = std::thread::scope(|s| {
+            let jobs = [0, 1].map(|r| {
+                let work = &run;
+                s.spawn(move || work(&Rank::new(r, db.shape()?.partition(ep, tp, r)?, Some(id))?))
+            });
+            jobs.map(|j| j.join().unwrap())
+        });
+        let [a, b] = results;
+        let out = a?;
+        assert_eq!(out, b?);
+        check(&weights, &x, &ids, &p, &out);
     }
     Ok(())
 }

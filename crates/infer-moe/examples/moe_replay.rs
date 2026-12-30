@@ -5,7 +5,7 @@ use half::f16;
 use infer_moe::{
     Partition,
     checkpoint::Checkpoint,
-    cuda::{Dispatch, Experts, Id, Rank},
+    cuda::{Dispatch, Experts, Id, Rank, Reduction},
 };
 use serde_json::json;
 use std::{
@@ -89,6 +89,7 @@ struct Session<'a> {
     output: PathBuf,
     plan: Plan,
     dispatch: Dispatch,
+    reduction: Reduction,
     id: Option<Id>,
     barrier: Barrier,
 }
@@ -102,7 +103,7 @@ impl Session<'_> {
         writeln!(
             log,
             "{}",
-            json!({"device":device,"rank_init_ms":start.elapsed().as_secs_f64()*1e3,"experts":part.experts(),"channels":part.channels(),"dispatch":format!("{:?}",self.dispatch),"weight_bytes":part.packed_bytes()?})
+            json!({"device":device,"rank_init_ms":start.elapsed().as_secs_f64()*1e3,"experts":part.experts(),"channels":part.channels(),"reduction":format!("{:?}", self.reduction),"dispatch":format!("{:?}",self.dispatch),"weight_bytes":part.packed_bytes()?})
         )?;
         for (&layer, widths) in &self.plan {
             let samples = Samples::open(&self.input, layer, h, k, *widths.iter().max().unwrap())?;
@@ -111,7 +112,7 @@ impl Session<'_> {
             gpu.synchronize()?;
             let load_ms = start.elapsed().as_secs_f64() * 1e3;
             for &m in widths {
-                let mut batch = op.frame(m, self.dispatch)?;
+                let mut batch = op.frame_with_reduction(m, self.dispatch, self.reduction)?;
                 let a = usize::from(m != 1);
                 let xs = &samples.x[h * a..h * (a + m)];
                 let prob = &samples.prob[k * a..k * (a + m)];
@@ -195,7 +196,7 @@ impl Session<'_> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 6 {
-        cc::bail!("usage: moe_replay INPUT_DIR OUT_DIR EP TP direct|grouped|auto GGUF...")
+        cc::bail!("usage: moe_replay INPUT_DIR OUT_DIR EP TP direct|grouped|auto|half GGUF...")
     }
     let input = PathBuf::from(&args[0]);
     let plan: Plan =
@@ -209,7 +210,7 @@ fn main() -> Result<()> {
     let dispatch = match args[4].as_str() {
         "direct" => Dispatch::Direct,
         "grouped" => Dispatch::Grouped,
-        "auto" => Dispatch::Auto,
+        "auto" | "half" => Dispatch::Auto,
         _ => cc::bail!("bad dispatch"),
     };
     let db = Checkpoint::open(&args[5..])?;
@@ -229,6 +230,11 @@ fn main() -> Result<()> {
         output,
         plan,
         dispatch,
+        reduction: if args[4] == "half" {
+            Reduction::ScaledF16
+        } else {
+            Reduction::F32
+        },
         id,
         barrier: Barrier::new(world),
     };

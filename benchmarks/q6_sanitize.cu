@@ -11,8 +11,9 @@
 extern "C" int infer_six_pack(const uint8_t*, uint32_t*, int, int, int, int, int, int, int,
                               cudaStream_t);
 extern "C" int infer_six_run(const uint32_t*, const uint32_t*, const uint32_t*, const half*,
-                             const int*, const float*, int*, half*, half*, float*, int, int, int,
-                             int, int, int, int, cudaStream_t);
+                             const int*, const float*, int*, half*, half*, void*, int, int, int,
+                             int, int, int, int, float, cudaStream_t);
+extern "C" int infer_six_expand(const half*, float*, int, float, cudaStream_t);
 static void ok(int rc) {
   if (rc) {
     fprintf(stderr, "CUDA error %d\n", rc);
@@ -44,8 +45,11 @@ int main() {
   for (size_t i = 0; i < selected.size(); i++) selected[i] = e + i % top;
   ok(cudaMemcpy(ids, selected.data(), selected.size() * sizeof(int), cudaMemcpyHostToDevice));
   for (int m : {1, 33}) {
-    ok(infer_six_run(w, w, dw, x, ids, prob, tasks, mid, outputs, y, m, h, d, top, e, e, m > 1,
+    ok(infer_six_run(w, w, dw, x, ids, prob, tasks, mid, outputs, y, m, h, d, top, e, e, m > 1, 0.f,
                      nullptr));
+    ok(infer_six_run(w, w, dw, x, ids, prob, tasks, mid, outputs, x, m, h, d, top, e, e, m > 1,
+                     .25f, nullptr));
+    ok(infer_six_expand(x, y, m * h, 4.f, nullptr));
     ok(cudaDeviceSynchronize());
   }
   int count = 0;
