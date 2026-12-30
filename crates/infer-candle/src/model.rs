@@ -4,9 +4,11 @@ use crate::attention::{Attention, Cache};
 use crate::checkpoint::Weights;
 use crate::shard::Parallel;
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{Embedding, Linear, RmsNorm};
+mod vocabulary;
+use candle_nn::{Linear, RmsNorm};
 use infer_core::BatchPlan;
 use serde::Deserialize;
+use vocabulary::Vocabulary;
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -102,9 +104,8 @@ struct Layer {
 pub struct Model {
     pub config: Config,
     pub device: Device,
-    embed: Embedding,
+    vocabulary: Vocabulary,
     norm: RmsNorm,
-    head: Linear,
     pub(crate) projection: crate::Projection,
     layers: Vec<Layer>,
     cos: Tensor,
@@ -141,35 +142,14 @@ impl Model {
         let device = vb.device().clone();
         let dtype = vb.dtype();
         let base = vb.pp("model");
-        let embed = Embedding::new(
-            base.pp("embed_tokens")
-                .get(&[config.vocab_size, h], "weight", None)?,
-            h,
-        );
+        let vocabulary = Vocabulary::load(
+            &vb,
+            &config,
+            &parallel,
+            matches!(kernels, Kernels::Q8All(_)),
+        )?;
         let norm = base.pp("norm").norm(h, config.rms_norm_eps)?;
         let projection = parallel.projection;
-        let head = if projection == crate::Projection::Sharded {
-            let (rank, world) = parallel.rank_world();
-            let split = crate::shard::Partition::new(world, rank, config.vocab_size)?;
-            if config.tie_word_embeddings {
-                let n = config.vocab_size / world;
-                Linear::new(embed.embeddings().narrow(0, rank * n, n)?, None)
-            } else {
-                Linear::new(
-                    vb.pp("lm_head")
-                        .get(&[config.vocab_size, h], "weight", split.slice(0))?,
-                    None,
-                )
-            }
-        } else if config.tie_word_embeddings {
-            Linear::new(embed.embeddings().clone(), None)
-        } else {
-            Linear::new(
-                vb.pp("lm_head")
-                    .get(&[config.vocab_size, h], "weight", None)?,
-                None,
-            )
-        };
         let rows = pages
             .checked_mul(page_size)
             .ok_or_else(|| candle_core::Error::Msg("cache size overflow".into()))?;
@@ -184,7 +164,9 @@ impl Model {
         let cos = angles.cos()?.to_dtype(dtype)?;
         let sin = angles.sin()?.to_dtype(dtype)?;
         let mut layers = Vec::new();
-        let blocks = base.pp("layers").compact(matches!(kernels, Kernels::Q8(_)));
+        let blocks = base
+            .pp("layers")
+            .compact(matches!(kernels, Kernels::Q8(_) | Kernels::Q8All(_)));
         for n in 0..config.num_hidden_layers {
             let layer = blocks.pp(n);
             let attn = layer.pp("self_attn");
@@ -216,9 +198,8 @@ impl Model {
         Ok(Self {
             config,
             device,
-            embed,
+            vocabulary,
             norm,
-            head,
             projection,
             layers,
             cos,
@@ -230,7 +211,7 @@ impl Model {
     }
     #[cfg(feature = "flashinfer")]
     pub(crate) fn score_columns(&self) -> usize {
-        self.head.weight().dims()[0]
+        self.vocabulary.columns()
     }
     #[cfg(feature = "flashinfer")]
     pub(crate) fn kernel_mode(&self) -> Kernels {
@@ -309,7 +290,7 @@ impl Model {
                 .transpose(0, 1)?
                 .contiguous()
         };
-        let mut x = ids.apply(&self.embed)?;
+        let mut x = self.vocabulary.embed(ids)?;
         for layer in &self.layers {
             let hidden = x.apply(&layer.input)?;
             let (q, k, v) = (
@@ -349,11 +330,7 @@ impl Model {
         }
         let Some(idx) = indices else { return Ok(None) };
         let output = x.index_select(idx, 0)?.apply(&self.norm)?;
-        #[cfg(feature = "flashinfer")]
-        if self.projection != crate::Projection::Model {
-            return crate::flash::project(&output, self.head.weight()).map(Some);
-        }
-        output.apply(&self.head)?.to_dtype(DType::F32).map(Some)
+        self.vocabulary.project(&output, self.projection).map(Some)
     }
 }
 

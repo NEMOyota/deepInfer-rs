@@ -5,6 +5,24 @@ use candle_core::{CudaStorage, Device, Module, op::BackpropOp};
 
 unsafe extern "C" {
     fn infer_q8_pack(raw: u64, dst: u64, n: i32, k: i32, stream: *mut c_void) -> *const c_char;
+    fn infer_q8_gather(
+        w: u64,
+        input: u64,
+        dst: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> *const c_char;
+    fn infer_q8_project(
+        w: u64,
+        input: u64,
+        dst: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> *const c_char;
     fn infer_q8_linear(
         w: u64,
         x: u64,
@@ -30,39 +48,144 @@ pub(crate) struct Q8 {
     width: usize,
 }
 
-impl Q8 {
-    pub(crate) fn pack(raw: &[u8], n: usize, k: usize, dev: &Device) -> Result<Self> {
-        if n == 0
-            || k == 0
-            || !n.is_multiple_of(16)
-            || !k.is_multiple_of(32)
-            || n.checked_mul(k)
-                .is_none_or(|s| s > i32::MAX as usize || raw.len() != s / 32 * 34)
+// Both the aligned transformer matrices and a vocabulary with partial
+// tiles use this representation. Only the vocabulary kernels mask tail rows.
+fn pack_tiles(raw: &[u8], n: usize, k: usize, dev: &Device) -> Result<Tensor> {
+    let padded = n
+        .checked_next_multiple_of(16)
+        .and_then(|rows| rows.checked_mul(k));
+    let Some(count) = padded.filter(|&s| s <= i32::MAX as usize) else {
+        candle_core::bail!("Q8_0 weight exceeds the CUDA indexing range")
+    };
+    if n == 0 || k == 0 || !k.is_multiple_of(32) || raw.len() != n * k / 32 * 34 {
+        candle_core::bail!("invalid Q8_0 table")
+    }
+    let device = dev.as_cuda_device()?;
+    let stream = device.cuda_stream();
+    let src = Tensor::from_slice(raw, raw.len(), dev)?;
+    pointer!(stream, input, src, u8);
+    let len = count / 32 * 34;
+    // SAFETY: each tile writes all 512 codes and 16 two-byte scales.
+    let mut dst = unsafe { device.alloc::<u8>(len)? };
+    {
+        let (output, _guard) = dst.device_ptr_mut(&stream);
+        // SAFETY: pack clamps source row indices to n-1. The owned destination
+        // includes storage for the padded rows. Both use the same stream.
+        status(unsafe {
+            infer_q8_pack(input, output, n as i32, k as i32, stream.cu_stream().cast())
+        })?;
+    }
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(dst, device.clone())),
+        (len,),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+#[derive(Clone)]
+pub(crate) struct Q8Table {
+    packed: Tensor,
+    pub(crate) rows: usize,
+    width: usize,
+}
+
+impl Q8Table {
+    pub(crate) fn pack(raw: &[u8], rows: usize, width: usize, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            packed: pack_tiles(raw, rows, width, dev)?,
+            rows,
+            width,
+        })
+    }
+
+    pub(crate) fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        let m = ids.dims1()?;
+        if m == 0
+            || m > i32::MAX as usize / self.width
+            || !ids.device().same_device(self.packed.device())
         {
-            candle_core::bail!("Q8_0 linear needs complete 16x32 tiles")
+            candle_core::bail!("incompatible Q8_0 token ids")
         }
-        let device = dev.as_cuda_device()?;
+        let device = self.packed.device().as_cuda_device()?;
         let stream = device.cuda_stream();
-        let src = Tensor::from_slice(raw, raw.len(), dev)?;
-        pointer!(stream, input, src, u8);
-        // SAFETY: each tile writes all 512 codes and 16 two-byte scales.
-        let mut dst = unsafe { device.alloc::<u8>(raw.len())? };
+        pointer!(stream, w, &self.packed, u8);
+        pointer!(stream, input, ids, u32);
+        // SAFETY: gather covers every vector, including the defensive invalid-id branch.
+        let mut dst = unsafe { device.alloc::<f16>(m * self.width)? };
         {
-            let (output, _guard) = dst.device_ptr_mut(&stream);
-            // SAFETY: source and destination have identical sizes, own their
-            // allocations and use this device's stream through launch.
+            let (out, _guard) = dst.device_ptr_mut(&stream);
+            // SAFETY: contiguous u32 ids, all indices checked on the device, no aliasing.
             status(unsafe {
-                infer_q8_pack(input, output, n as i32, k as i32, stream.cu_stream().cast())
+                infer_q8_gather(
+                    w,
+                    input,
+                    out,
+                    m as i32,
+                    self.rows as i32,
+                    self.width as i32,
+                    stream.cu_stream().cast(),
+                )
             })?;
         }
-        let packed = Tensor::from_storage(
+        Ok(Tensor::from_storage(
             Storage::Cuda(CudaStorage::wrap_cuda_slice(dst, device.clone())),
-            (raw.len(),),
+            (m, self.width),
             BackpropOp::none(),
             false,
-        );
+        ))
+    }
+
+    pub(crate) fn project(&self, x: &Tensor) -> Result<Tensor> {
+        let (m, k) = x.dims2()?;
+        if k != self.width
+            || m == 0
+            || m > 32 * 65535
+            || m > i32::MAX as usize / k.max(self.rows)
+            || !x.device().same_device(self.packed.device())
+        {
+            candle_core::bail!("incompatible Q8_0 vocabulary input")
+        }
+        let device = self.packed.device().as_cuda_device()?;
+        let stream = device.cuda_stream();
+        pointer!(stream, w, &self.packed, u8);
+        pointer!(stream, input, x, f16);
+        if !input.is_multiple_of(16) {
+            candle_core::bail!("unaligned Q8_0 vocabulary input")
+        }
+        // SAFETY: the masked stores cover exactly the unpadded vocabulary.
+        let mut dst = unsafe { device.alloc::<f32>(m * self.rows)? };
+        {
+            let (out, _guard) = dst.device_ptr_mut(&stream);
+            // SAFETY: K is a multiple of 32. Both operands remain live on this stream.
+            status(unsafe {
+                infer_q8_project(
+                    w,
+                    input,
+                    out,
+                    m as i32,
+                    self.rows as i32,
+                    k as i32,
+                    stream.cu_stream().cast(),
+                )
+            })?;
+        }
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(dst, device.clone())),
+            (m, self.rows),
+            BackpropOp::none(),
+            false,
+        ))
+    }
+}
+
+impl Q8 {
+    pub(crate) fn pack(raw: &[u8], n: usize, k: usize, dev: &Device) -> Result<Self> {
+        if !n.is_multiple_of(16) {
+            candle_core::bail!("Q8_0 linear needs complete 16x32 tiles")
+        }
         Ok(Self {
-            packed,
+            packed: pack_tiles(raw, n, k, dev)?,
             out: n,
             width: k,
         })
@@ -208,6 +331,72 @@ mod tests {
                 assert!(max_scaled < 0.002, "m={m},n={n},k={k}: {max_scaled}");
             }
             assert!(Q8::pack(&bytes[1..], n, k, &dev).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM80+"]
+    fn q8_mma_vocabulary_masks_tail_rows_and_preserves_token_order() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        for (n, k) in [
+            (1usize, 32usize),
+            (7, 96),
+            (8, 128),
+            (15, 96),
+            (16, 64),
+            (17, 256),
+            (33, 4096),
+            (49, 1024),
+        ] {
+            let mut bytes = Vec::new();
+            let mut dense = Vec::new();
+            for b in 0..n * k / 32 {
+                let scale = f16::from_f32(((b * 7) % 19 + 1) as f32 / 8192.);
+                bytes.extend_from_slice(&scale.to_le_bytes());
+                for j in 0..32 {
+                    let code = ((b * 31 + j * 157) as u8) as i8;
+                    bytes.push(code as u8);
+                    dense.push(f16::from_f32(code as f32 * scale.to_f32()));
+                }
+            }
+            let table = Q8Table::pack(&bytes, n, k, &dev)?;
+            let cpu = Tensor::from_vec(dense, (n, k), &Device::Cpu)?;
+            let w = cpu.to_dtype(candle_core::DType::F32)?.to_device(&dev)?;
+            let mut first = None;
+            for m in [1, 8, 9, 16, 17, 32, 33, 61] {
+                let ids = Tensor::from_vec(
+                    (0..m)
+                        .map(|j| ((n - 1 + j * 7) % n) as u32)
+                        .collect::<Vec<_>>(),
+                    m,
+                    &Device::Cpu,
+                )?;
+                let x = table.embed(&ids.to_device(&dev)?)?;
+                assert_eq!(
+                    x.to_vec2::<f16>()?,
+                    cpu.index_select(&ids, 0)?.to_vec2::<f16>()?
+                );
+                let actual = table.project(&x)?;
+                assert_eq!(actual.dims2()?, (m, n));
+                let row = actual.get(0)?.to_vec1::<f32>()?;
+                assert_eq!(first.get_or_insert(row.clone()), &row);
+                let reference = x.to_dtype(candle_core::DType::F32)?.matmul(&w.t()?)?;
+                let error = ((&actual - &reference)?.abs()? / (reference.abs()? + 1.)?)?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(error < 0.0003, "m={m},n={n},k={k}: {error}");
+            }
+            let bad = Tensor::new(&[n as u32, u32::MAX], &dev)?;
+            assert!(
+                table
+                    .embed(&bad)?
+                    .flatten_all()?
+                    .to_vec1::<f16>()?
+                    .iter()
+                    .all(|v| *v == f16::ZERO)
+            );
+            assert!(Q8Table::pack(&bytes[1..], n, k, &dev).is_err());
         }
         Ok(())
     }

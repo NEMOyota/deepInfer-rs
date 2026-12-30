@@ -287,6 +287,17 @@ impl<'a> Weights<'a> {
         self
     }
 
+    #[cfg(feature = "flashinfer")]
+    pub fn table(&self, shape: [usize; 2], slice: Option<Slice>) -> Result<crate::flash::Q8Table> {
+        let name = format!("{}weight", self.prefix);
+        self.db.read(&name, &shape, slice, |kind, dims, bytes| {
+            if !matches!(kind, Encoding::Q8) {
+                candle_core::bail!("expected Q8_0 vocabulary {name}")
+            }
+            crate::flash::Q8Table::pack(bytes, dims[0], dims[1], self.device())
+        })
+    }
+
     pub fn matrix(
         &self,
         shape: [usize; 2],

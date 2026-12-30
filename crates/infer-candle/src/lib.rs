@@ -39,6 +39,8 @@ pub enum Kernels {
     Tiled(TileLimit),
     /// Keep GGUF Q8_0 transformer matrices compressed on SM80+.
     Q8(TileLimit),
+    /// Keep the embedding and output tables in Q8_0 too.
+    Q8All(TileLimit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -50,14 +52,17 @@ pub enum TileLimit {
 impl Kernels {
     #[cfg(feature = "flashinfer")]
     fn rotary(self) -> bool {
-        matches!(self, Self::Rotary | Self::Tiled(_) | Self::Q8(_))
+        matches!(
+            self,
+            Self::Rotary | Self::Tiled(_) | Self::Q8(_) | Self::Q8All(_)
+        )
     }
 
     /// Average packed query length, as in FlashInfer's SM80+ FA2 scheduler.
     /// A pure decode frame uses a fixed tile, including single-token GQA.
     #[cfg(any(feature = "flashinfer", test))]
     fn query_tile(self, tokens: usize, sequences: usize, group: usize) -> usize {
-        let (Self::Tiled(limit) | Self::Q8(limit)) = self else {
+        let (Self::Tiled(limit) | Self::Q8(limit) | Self::Q8All(limit)) = self else {
             return 16;
         };
         if tokens <= sequences || sequences == 0 {
@@ -90,7 +95,7 @@ fn prefill_and_decode_tiles_are_shape_bounded() {
 pub enum Projection {
     #[default]
     Model,
-    /// CUDA GemmEx emits FP32 logits directly from FP16 operands.
+    /// CUDA projection emits FP32 logits directly from FP16 operands.
     Float,
     /// Per-rank FP32 scores and a global (score, token) maximum for greedy TP.
     Sharded,
