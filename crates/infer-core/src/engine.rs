@@ -1,3 +1,4 @@
+mod coalesce;
 mod replicas;
 pub use replicas::*;
 mod scheduler;
@@ -32,6 +33,8 @@ pub struct Sequence {
     last_service: Id,
     pages: Vec<PageHandle>,
     prefix_cursor: Option<PageHandle>,
+    /// Admission opportunities spent waiting for an identical unpublished page.
+    pub prefix_waits: usize,
 }
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -42,6 +45,9 @@ pub struct Limits {
     pub work_tokens: usize,
     pub chunk: usize,
     pub prefix_pages: usize,
+    /// Max admission turns to wait for another request computing a shared prefix.
+    /// Zero keeps ordinary independent admission.
+    pub prefix_wait_steps: usize,
     pub events: usize,
     pub records: usize,
     pub namespace: String,
@@ -58,6 +64,7 @@ impl Default for Limits {
             work_tokens: 64,
             chunk: 16,
             prefix_pages: 0,
+            prefix_wait_steps: 0,
             events: 1024,
             records: 256,
             namespace: "sim-v1".into(),
@@ -72,6 +79,7 @@ pub struct Metrics {
     pub peak_active: usize,
     pub peak_waiting: usize,
     pub peak_leases: usize,
+    pub prefix_waits: u64,
     pub events_dropped: u64,
     pub received: u64,
     pub rejected: u64,
@@ -214,6 +222,7 @@ impl<B: Backend> Engine<B> {
                 state: RequestState::Waiting,
                 pages: Vec::new(),
                 prefix_cursor: None,
+                prefix_waits: 0,
                 progress: Progress::default(),
                 output: VecDeque::new(),
                 pending: None,
@@ -381,18 +390,41 @@ impl<B: Backend> Engine<B> {
         while self.cache.evict(&mut self.kv) {}
     }
     fn admit(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
         let active = self
             .sequences
             .values()
             .filter(|s| s.state == RequestState::Active)
             .count();
-        for _ in active..self.limits.active {
+        let mut slots = self.limits.active.saturating_sub(active);
+        if slots == 0 {
+            return;
+        }
+        let mut writers = coalesce::PendingPages::new(&self.limits);
+        if writers.enabled() {
+            for seq in self.sequences.values() {
+                writers.register(seq)
+            }
+        }
+        let mut delayed = Vec::new();
+        // Leave the last slot available for the oldest delayed reader. Other
+        // slots may admit independent prefixes while the writer makes progress.
+        while slots > 0 && (delayed.is_empty() || slots > 1) {
             let Some(&id) = self.waiting.front() else {
                 break;
             };
             let s = self.sequences.get_mut(&id).unwrap();
             let size = self.limits.page_size;
             let mut pages = self.cache.lookup(&s.request.prompt, size);
+            if writers.should_wait(s, &pages) {
+                self.waiting.pop_front();
+                delayed.push(id);
+                s.prefix_waits += 1;
+                self.metrics.prefix_waits += 1;
+                continue;
+            }
             for h in &pages {
                 assert!(self.kv.retain(*h, Reference::Owner))
             }
@@ -413,6 +445,11 @@ impl<B: Backend> Engine<B> {
             s.pages = pages;
             s.state = RequestState::Active;
             s.last_service = self.next_job.saturating_sub(1);
+            slots -= 1;
+            writers.register(s);
+        }
+        for id in delayed.into_iter().rev() {
+            self.waiting.push_front(id);
         }
     }
     pub fn step(&mut self, now: Tick) {

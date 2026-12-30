@@ -92,6 +92,7 @@ fn window(
     let mut routes = Vec::with_capacity(n);
     let mut assigned = Vec::with_capacity(n);
     let mut used = vec![0; n];
+    let mut waits = vec![0; n];
     let mut finished = 0;
     let prior: Vec<_> = pool
         .engines()
@@ -151,6 +152,7 @@ fn window(
         assert_eq!(outputs[id].len(), decode);
         assert_eq!(seq.output, outputs[id]);
         used[id] = seq.progress.reused;
+        waits[id] = seq.prefix_waits;
     }
     let mut late = false;
     let mut jobs = 0;
@@ -172,7 +174,7 @@ fn window(
         json!({
             "case":case.name,"backend":mode,"round":round,"preload":seed,"warmup":seed||round<=0,
             "prompts":sizes,"decode":decode,"wall_us":wall,"tokens":outputs,"at_us":times,"jobs":jobs,"work":work,
-            "routes":routes,"reused":used,"replicas":replicas,"late":late
+            "routes":routes,"reused":used,"prefix_waits":waits,"replicas":replicas,"late":late
         })
     );
     if !seed && round > 0 && late {
@@ -185,7 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, weights, tp, dp, plan, repeats, policies, extra @ ..] = args.as_slice() else {
         return Err(
-            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive [rotary|tile64|q8|q8all]"
+            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix,adaptive [rotary|tile64|q8|q8all [PREFIX_WAIT_STEPS]]"
                 .into(),
         );
     };
@@ -218,10 +220,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if pages == 0 || cases.iter().any(|c| c.pages.unwrap_or(2048) != pages) {
         return Err("choose a common nonzero KV capacity".into());
     }
-    let mode = match extra {
-        [] => "rotary",
-        [x] => x.as_str(),
-        _ => return Err("expected one kernel selection".into()),
+    let (mode, prefix_wait_steps) = match extra {
+        [] => ("rotary", 0),
+        [x] => (x.as_str(), 0),
+        [x, w] => (x.as_str(), w.parse::<usize>()?),
+        _ => return Err("expected a kernel and optional prefix wait limit".into()),
     };
     let kernels = match mode {
         "rotary" => Kernels::Rotary,
@@ -271,6 +274,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         active: 128,
         output: cases.iter().map(|c| c.decode).max().unwrap(),
         events: 8192,
+        prefix_wait_steps,
         prefix_pages: if cases.iter().any(|c| c.shared > 0) {
             pages / 2
         } else {
@@ -296,6 +300,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 format!("tp{tp}-dp{dp}-{label}")
             } else {
                 format!("tp{tp}-dp{dp}-{mode}-{label}")
+            };
+            let mode = if extra.len() == 2 {
+                format!("{mode}-wait{prefix_wait_steps}")
+            } else {
+                mode
             };
             for round in -2..=repeats {
                 pool.clear_prefix();

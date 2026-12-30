@@ -40,7 +40,9 @@ def validate(x):
     for r in x["replicas"]:
         assert r["captures"]==r["primed"]==0
         assert r["eager"]+r["launches"]==r["jobs"]
-    return dict(**timing(x),computed=x["work"],reused=sum(x["reused"]),busiest=max(work),
+    waits=x.get("prefix_waits")
+    diagnostics={} if waits is None else dict(deferred=sum(n>0 for n in waits),wait_turns=sum(waits),max_wait=max(waits))
+    return dict(**timing(x),computed=x["work"],reused=sum(x["reused"]),busiest=max(work),**diagnostics,
                 max_share=max(work)/sum(work), hit_requests=sum(r>0 for r in x["reused"]),
                 launches=sum(r["launches"] for r in x["replicas"]))
 
