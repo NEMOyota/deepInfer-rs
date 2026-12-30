@@ -931,6 +931,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-moe"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "half",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "infer-serve"
 version = "0.1.0"
 dependencies = [
