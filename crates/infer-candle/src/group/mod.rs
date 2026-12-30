@@ -194,8 +194,7 @@ impl GroupBackend {
         {
             return Err("expected distinct GPU ordinals and a positive deadline".into());
         }
-        let model: crate::model::Config =
-            serde_json::from_slice(&std::fs::read(cfg.checkpoint.join("config.json"))?)?;
+        let model = crate::checkpoint::config(&cfg.checkpoint)?;
         model.validate()?;
         Layout::for_rank(
             0,

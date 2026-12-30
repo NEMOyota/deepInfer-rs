@@ -1,6 +1,8 @@
-//! Read dense HF weights into a single reusable host buffer. Only the local rank's
+//! Read HF or GGUF weights into a single reusable host buffer. Only the local rank's
 //! slice reaches the GPU. Keep the shard descriptors open to catch short reads
 //! and avoid mapping a checkpoint that a different process could truncate.
+mod gguf;
+use crate::model::Config;
 use candle_core::safetensors::Load;
 use candle_core::{DType, Device, Result, Tensor};
 use safetensors::tensor::{Metadata, TensorView};
@@ -18,9 +20,21 @@ struct Index {
     weight_map: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Encoding {
+    Float(safetensors::Dtype),
+    Q8,
+}
+
+struct Record {
+    shape: Vec<usize>,
+    encoding: Encoding,
+    data_offsets: (usize, usize),
+}
+
 struct Source {
     file: RefCell<File>,
-    header: Metadata,
+    records: BTreeMap<String, Record>,
     offset: u64,
 }
 
@@ -44,7 +58,20 @@ impl Source {
         }
         Ok(Self {
             file: RefCell::new(file),
-            header,
+            records: header
+                .tensors()
+                .into_iter()
+                .map(|(k, info)| {
+                    (
+                        k,
+                        Record {
+                            shape: info.shape.clone(),
+                            encoding: Encoding::Float(info.dtype),
+                            data_offsets: info.data_offsets,
+                        },
+                    )
+                })
+                .collect(),
             offset,
         })
     }
@@ -66,7 +93,44 @@ pub(super) struct Checkpoint {
     device: Device,
 }
 
+fn hf_config(dir: &Path) -> Result<Config> {
+    serde_json::from_slice(&fs::read(dir.join("config.json"))?).map_err(candle_core::Error::wrap)
+}
+
+#[cfg(feature = "parallel")]
+pub(super) fn config(path: &Path) -> Result<Config> {
+    if path.is_file() {
+        Ok(gguf::open(path)?.0)
+    } else {
+        hf_config(path)
+    }
+}
+
 impl Checkpoint {
+    pub fn load(path: &Path, dtype: DType, device: &Device) -> Result<(Config, Self)> {
+        if !path.is_file() {
+            return Ok((hf_config(path)?, Self::open(path, dtype, device)?));
+        }
+        let (config, src) = gguf::open(path)?;
+        let name = "GGUF";
+        let weight_map = src
+            .records
+            .keys()
+            .cloned()
+            .map(|k| (k, name.to_owned()))
+            .collect();
+        Ok((
+            config,
+            Self {
+                index: Index { weight_map },
+                files: BTreeMap::from([(name.to_owned(), src)]),
+                buffer: RefCell::new(Vec::new()),
+                dtype,
+                device: device.clone(),
+            },
+        ))
+    }
+
     pub fn open(dir: &Path, dtype: DType, device: &Device) -> Result<Self> {
         let index = dir.join("model.safetensors.index.json");
         let mut files = BTreeMap::new();
@@ -76,9 +140,9 @@ impl Checkpoint {
             let name = "model.safetensors";
             let file = Source::open(&dir.join(name))?;
             let weight_map = file
-                .header
-                .tensors()
-                .into_keys()
+                .records
+                .keys()
+                .cloned()
                 .map(|t| (t, name.to_owned()))
                 .collect();
             files.insert(name.to_owned(), file);
@@ -95,7 +159,7 @@ impl Checkpoint {
             if !files.contains_key(name) {
                 files.insert(name.clone(), Source::open(&dir.join(name))?);
             }
-            if files[name].header.info(tensor).is_none() {
+            if !files[name].records.contains_key(tensor) {
                 candle_core::bail!("index points to missing weight {tensor} in {name}")
             }
         }
@@ -122,21 +186,23 @@ impl Checkpoint {
             .get(name)
             .and_then(|file| self.files.get(file))
             .ok_or_else(|| candle_core::Error::Msg(format!("missing weight {name}")))?;
-        let info = source.header.info(name).expect("validated weight map");
+        let info = source.records.get(name).expect("validated weight map");
         if info.shape != shape || shape.contains(&0) {
             candle_core::bail!(
                 "shape mismatch for {name}: expected {shape:?}, got {:?}",
                 info.shape
             )
         }
-        if !matches!(
-            info.dtype,
-            safetensors::Dtype::F16
-                | safetensors::Dtype::BF16
-                | safetensors::Dtype::F32
-                | safetensors::Dtype::F64
-        ) {
-            candle_core::bail!("unsupported weight type for {name}: {:?}", info.dtype)
+        if let Encoding::Float(dtype) = info.encoding
+            && !matches!(
+                dtype,
+                safetensors::Dtype::F16
+                    | safetensors::Dtype::BF16
+                    | safetensors::Dtype::F32
+                    | safetensors::Dtype::F64
+            )
+        {
+            candle_core::bail!("unsupported weight type for {name}: {dtype:?}")
         }
         let (mut start, end) = info.data_offsets;
         let mut len = end - start;
@@ -159,6 +225,11 @@ impl Checkpoint {
                 columns = Some((stride, rank, parts));
             }
         }
+        if matches!(info.encoding, Encoding::Q8)
+            && !local.last().is_some_and(|n| n.is_multiple_of(32))
+        {
+            candle_core::bail!("partition splits a Q8_0 block in {name}")
+        }
         let mut buf = self.buffer.borrow_mut();
         if buf.len() < len {
             buf.resize(len, 0);
@@ -176,9 +247,13 @@ impl Checkpoint {
             }
             len /= parts;
         }
-        let view =
-            TensorView::new(info.dtype, local, &buf[..len]).map_err(candle_core::Error::wrap)?;
-        view.load(&self.device)?.to_dtype(self.dtype)
+        match info.encoding {
+            Encoding::Float(dtype) => TensorView::new(dtype, local, &buf[..len])
+                .map_err(candle_core::Error::wrap)?
+                .load(&self.device)?
+                .to_dtype(self.dtype),
+            Encoding::Q8 => gguf::expand(&buf[..len], local, self.dtype, &self.device),
+        }
     }
 }
 

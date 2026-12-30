@@ -16,7 +16,7 @@ def percentile(values, p):
 
 def metrics(row):
     at = row["at_us"]
-    assert row["jobs"] > 0 and row["free_pages"] == 2048
+    assert row["jobs"] > 0 and row["free_pages"] == row.get("pages", 2048)
     assert len(at) == len(row["tokens"]) == len(row["prompts"])
     assert row["work"] == sum(row["prompts"]) + len(at) * (row["decode"] - 1)
     return timing(row)

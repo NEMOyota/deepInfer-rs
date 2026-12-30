@@ -15,6 +15,7 @@ struct Case {
     decode: usize,
     chunk: usize,
     budget: usize,
+    pages: Option<usize>,
 }
 
 #[path = "common/prompt.rs"]
@@ -93,7 +94,7 @@ fn burst(
             "case": c.name, "backend": backend, "round":round, "warmup":round<=0,
             "prompts":c.prompts, "decode":c.decode, "wall_us":end, "tokens":outputs, "at_us":at,
             "jobs":e.metrics.jobs-before.0, "work":e.metrics.work-before.1,
-            "peak_pages":e.kv().peak, "free_pages":e.kv().free(), "replay_total": e.backend().replay_stats(),
+            "pages":e.kv().capacity(), "peak_pages":e.kv().peak, "free_pages":e.kv().free(), "replay_total": e.backend().replay_stats(),
         })
     );
     let now = e.backend().replay_stats();
@@ -115,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(plan)?)?;
     let first = cases.first().ok_or("empty plan")?;
     let size = 16;
-    let pages = 2048;
+    let pages = first.pages.unwrap_or(2048);
     let model = common::load(dir, backend, pages, size, false)?;
     let mut engine = Engine::with_limits(
         model,
@@ -142,6 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             || c.prompts.len() > 128
             || c.prompts.is_empty()
             || c.decode == 0
+            || c.pages != first.pages
             || c.chunk != first.chunk
             || c.budget != first.budget
             || repeats <= 0

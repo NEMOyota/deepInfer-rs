@@ -1,0 +1,7 @@
+[
+  {"name":"short","prompts":[128],"decode":64,"chunk":512,"budget":1024,"pages":512},
+  {"name":"batch8","prompts":[128,128,128,128,128,128,128,128],"decode":64,"chunk":512,"budget":1024,"pages":512},
+  {"name":"mixed","prompts":[33,409,7,1280,57,160,512,16],"decode":64,"chunk":512,"budget":1024,"pages":512},
+  {"name":"long","prompts":[2048],"decode":64,"chunk":512,"budget":1024,"pages":512},
+  {"name":"batch32","prompts":[64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64],"decode":64,"chunk":512,"budget":1024,"pages":512}
+]

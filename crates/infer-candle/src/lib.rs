@@ -21,7 +21,7 @@ pub struct ReplayStats {
 pub use attention::Attention;
 use candle_core::{DType, Device, Result, Tensor};
 use infer_core::*;
-use model::{Config, Model};
+use model::Model;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -148,8 +148,12 @@ impl CandleBackend {
         if kernels != Kernels::Reference && attention != Attention::FlashInfer {
             candle_core::bail!("device kernels require FlashInfer")
         }
-        let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
-            .map_err(candle_core::Error::wrap)?;
+        let dtype = if device.is_cuda() {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        let (config, weights) = checkpoint::Checkpoint::load(dir, dtype, &device)?;
         config.validate()?;
         if pages == 0
             || page_size == 0
@@ -185,12 +189,6 @@ impl CandleBackend {
                 )
             }
         }
-        let dtype = if device.is_cuda() {
-            DType::F16
-        } else {
-            DType::F32
-        };
-        let weights = checkpoint::Checkpoint::open(dir, dtype, &device)?;
         let model = Model::load(
             config,
             weights.root(),
