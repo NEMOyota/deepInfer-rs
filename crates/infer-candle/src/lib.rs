@@ -1,5 +1,6 @@
-//! Synchronous Qwen2 executor for the single-owner inference engine.
+//! Synchronous dense Qwen2 and Qwen3 executor for the single-owner inference engine.
 mod attention;
+mod checkpoint;
 #[cfg(feature = "flashinfer")]
 mod flash;
 mod model;
@@ -14,7 +15,6 @@ pub struct ReplayStats {
 }
 pub use attention::Attention;
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::VarBuilder;
 use infer_core::*;
 use model::{Config, Model};
 use std::{
@@ -45,7 +45,7 @@ pub struct CandleBackend {
     logits: Option<Tensor>,
 }
 impl CandleBackend {
-    /// Supports a single Hugging Face model.safetensors file, including tied embeddings.
+    /// Loads a single file or indexed Hugging Face safetensors shards.
     pub fn load(
         dir: &Path,
         device: Device,
@@ -78,9 +78,13 @@ impl CandleBackend {
             candle_core::bail!("invalid KV capacity")
         }
         if attention == Attention::FlashInfer
-            && (!device.is_cuda() || !cfg!(feature = "flashinfer") || config.dim() != 64)
+            && (!device.is_cuda()
+                || !cfg!(feature = "flashinfer")
+                || !matches!(config.dim(), 64 | 128))
         {
-            candle_core::bail!("FlashInfer requires CUDA, the flashinfer feature and head_dim=64")
+            candle_core::bail!(
+                "FlashInfer requires CUDA, the flashinfer feature and head_dim=64 or 128"
+            )
         }
         #[cfg(feature = "flashinfer")]
         if attention == Attention::FlashInfer {
@@ -104,11 +108,7 @@ impl CandleBackend {
         } else {
             DType::F32
         };
-        let vb = VarBuilder::from_buffered_safetensors(
-            std::fs::read(dir.join("model.safetensors"))?,
-            dtype,
-            &device,
-        )?;
+        let vb = checkpoint::weights(dir, dtype, &device)?;
         let model = Model::load(config, vb, pages, page_size, attention, kernels)?;
         Ok(Self {
             #[cfg(feature = "flashinfer")]

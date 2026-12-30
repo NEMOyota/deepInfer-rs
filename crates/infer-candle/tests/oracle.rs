@@ -19,8 +19,14 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny")
 }
 fn check(dir: PathBuf, device: Device, attention: Attention, tolerance: f32) {
-    let cases: Vec<Case> =
-        serde_json::from_slice(&std::fs::read(dir.join("oracle.json")).unwrap()).unwrap();
+    let oracle = if dir.join("oracle.json").is_file() {
+        dir.join("oracle.json")
+    } else {
+        PathBuf::from(
+            std::env::var_os("QWEN_ORACLE").expect("set QWEN_ORACLE for read-only checkpoints"),
+        )
+    };
+    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
     let backend = CandleBackend::load(&dir, device, attention, 16, 2).unwrap();
     let mut e = Engine::with_limits(
         backend,
@@ -111,6 +117,16 @@ fn check(dir: PathBuf, device: Device, attention: Attention, tolerance: f32) {
     assert_eq!(e.kv().capacity(), e.kv().free());
 }
 #[test]
+fn sharded_qwen3_per_head_norm_and_distinct_q_width() {
+    check(
+        fixture().with_file_name("tiny3"),
+        Device::Cpu,
+        Attention::Candle,
+        0.0001,
+    )
+}
+
+#[test]
 fn cpu_qwen_logits_and_prefix() {
     check(fixture(), Device::Cpu, Attention::Candle, 0.0001)
 }
@@ -137,7 +153,7 @@ fn cuda_logits() {
 }
 #[cfg(feature = "flashinfer")]
 #[test]
-#[ignore = "requires an SM80+ NVIDIA GPU and a head_dim=64 Qwen2 checkpoint"]
+#[ignore = "requires an SM80+ NVIDIA GPU and a supported checkpoint"]
 fn flashinfer_logits() {
     check(
         std::env::var_os("QWEN_DIR").map_or_else(fixture, PathBuf::from),
@@ -150,8 +166,14 @@ fn flashinfer_logits() {
 #[test]
 fn single_prefill_eos_and_cancelled_slot_reuse() {
     let dir = fixture();
-    let cases: Vec<Case> =
-        serde_json::from_slice(&std::fs::read(dir.join("oracle.json")).unwrap()).unwrap();
+    let oracle = if dir.join("oracle.json").is_file() {
+        dir.join("oracle.json")
+    } else {
+        PathBuf::from(
+            std::env::var_os("QWEN_ORACLE").expect("set QWEN_ORACLE for read-only checkpoints"),
+        )
+    };
+    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
     let backend = CandleBackend::load(&dir, Device::Cpu, Attention::Candle, 4, 2).unwrap();
     let mut engine = Engine::with_limits(
         backend,

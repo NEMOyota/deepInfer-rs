@@ -1,4 +1,4 @@
-// Packed NHD projections, physical KV is [2, pool_rows, kv_heads, 64].
+// Packed NHD projections, physical KV is [2, pool_rows, kv_heads, head_dim].
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -29,6 +29,7 @@ extern "C" const char* infer_scatter(uint64_t k, uint64_t v, uint64_t slots, uin
 // arithmetic expression as Candle. Rounding both products before adding
 // would suppress SM86 HFMA2 contraction and drift by one half ULP.
 namespace {
+template<int D>
 __global__ void rope_store(const half* q, const half* k, const half* v,
                            const half* cos, const half* sin, const int32_t* slots,
                            half* qout, half* pool, size_t plane, int rows, int heads,
@@ -42,27 +43,33 @@ __global__ void rope_store(const half* q, const half* k, const half* v,
   const int h = i % stride;
   const bool key = h >= heads;
   const int head = key ? h - heads : h;
-  const size_t src = (row * (key ? kv_heads : heads) + head) * 64 + lane;
+  const size_t src = (row * (key ? kv_heads : heads) + head) * D + lane;
+  const size_t dst = key ? (static_cast<size_t>(slots[row]) * kv_heads + head) * D + lane : src;
   const half* in = key ? k : q;
-  const half left = in[src], right = in[src + 32];
-  const half c = cos[row * 32 + lane], s = sin[row * 32 + lane];
-  const size_t dst = key ? (static_cast<size_t>(slots[row]) * kv_heads + head) * 64 + lane : src;
   half* out = key ? pool : qout;
-  out[dst] = left * c - right * s;
-  out[dst + 32] = left * s + right * c;
-  if (key) {
-    pool[plane + dst] = v[src];
-    pool[plane + dst + 32] = v[src + 32];
+  constexpr int width = D / 2;
+  #pragma unroll
+  for (int t = 0; t < width; t += 32) {
+    const half left = in[src + t], right = in[src + t + width];
+    const half c = cos[row * width + lane + t], s = sin[row * width + lane + t];
+    out[dst + t] = left * c - right * s;
+    out[dst + t + width] = left * s + right * c;
+    if (key) {
+      pool[plane + dst + t] = v[src + t];
+      pool[plane + dst + t + width] = v[src + t + width];
+    }
   }
 }
 }  // namespace
 
 extern "C" const char* infer_rotary(uint64_t q, uint64_t k, uint64_t v, uint64_t cos,
                                     uint64_t sin, uint64_t slots, uint64_t out, uint64_t pool,
-                                    size_t plane, int rows, int heads, int kv_heads,
+                                    size_t plane, int rows, int heads, int kv_heads, int dim,
                                     cudaStream_t stream) {
   const size_t warps = static_cast<size_t>(rows) * (heads + kv_heads);
-  rope_store<<<(warps + 3) / 4, 128, 0, stream>>>(
+  if (dim != 64 && dim != 128) return "unsupported rotary dimension";
+  auto launch = dim == 64 ? rope_store<64> : rope_store<128>;
+  launch<<<(warps + 3) / 4, 128, 0, stream>>>(
       reinterpret_cast<const half*>(q), reinterpret_cast<const half*>(k),
       reinterpret_cast<const half*>(v), reinterpret_cast<const half*>(cos),
       reinterpret_cast<const half*>(sin), reinterpret_cast<const int32_t*>(slots),

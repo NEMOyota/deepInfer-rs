@@ -15,6 +15,7 @@ unsafe extern "C" {
         rows: i32,
         heads: i32,
         kv_heads: i32,
+        dim: i32,
         stream: *mut c_void,
     ) -> *const c_char;
 }
@@ -52,15 +53,17 @@ impl FlashPlan {
             candle_core::bail!("missing packed cache or token slots")
         };
         let rows = slots.dim(0)?;
-        let dim = self.heads as usize;
+        let heads = self.heads as usize;
+        let d = pool.dim(3)?;
         let kv = self.kv_heads as usize;
-        if q.dims() != [rows, dim * 64]
-            || k.dims() != [rows, kv * 64]
+        if !matches!(d, 64 | 128)
+            || q.dims() != [rows, heads * d]
+            || k.dims() != [rows, kv * d]
             || v.dims() != k.dims()
-            || cos.dims() != [rows, 32]
+            || cos.dims() != [rows, d / 2]
             || sin.dims() != cos.dims()
             || pool.dims4()?.0 != 2
-            || pool.dims()[2..] != [kv, 64]
+            || pool.dims()[2..] != [kv, d]
         {
             candle_core::bail!("inconsistent rotary buffer layout")
         }
@@ -95,6 +98,7 @@ impl FlashPlan {
                         n,
                         self.heads,
                         self.kv_heads,
+                        d as i32,
                         stream.cu_stream().cast(),
                     )
                 };
@@ -114,7 +118,7 @@ impl FlashPlan {
         }
         Ok(Tensor::from_storage(
             Storage::Cuda(CudaStorage::wrap_cuda_slice(dst, device.clone())),
-            (rows, dim, 64),
+            (rows, heads, d),
             BackpropOp::none(),
             false,
         ))

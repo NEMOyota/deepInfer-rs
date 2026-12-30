@@ -1,4 +1,4 @@
-//! FP16, NHD, head dimension 64. Causal FA2 covers decode and chunked prefill.
+//! FP16, NHD, head dimension 64 or 128. Causal FA2 covers decode and chunked prefill.
 use super::attention::Cache;
 use candle_core::{
     Result, Storage, Tensor,
@@ -45,6 +45,7 @@ unsafe extern "C" {
         tiles: i32,
         heads: i32,
         kv_heads: i32,
+        dim: i32,
         page_size: i32,
         stream: *mut c_void,
         error: *mut c_char,
@@ -142,16 +143,26 @@ impl FlashPlan {
             .ok_or_else(|| candle_core::Error::Msg("missing slots".into()))?;
         let rows = slots.dim(0)?;
         let width = self.kv_heads as usize;
-        if k.dims() != [rows, width, 64]
+        let d = k.dim(2)?;
+        if !matches!(d, 64 | 128)
+            || k.dims() != [rows, width, d]
             || v.dims() != k.dims()
             || pool.dims4()?.0 != 2
-            || pool.dims()[2..] != [width, 64]
+            || pool.dims()[2..] != [width, d]
         {
             candle_core::bail!("invalid scatter shape")
         }
         pool.inplace_op1(&Scatter { slots, k, v })
     }
     pub(super) fn run(&self, cache: &Cache, q: &Tensor) -> Result<Tensor> {
+        let (_, heads, d) = q.dims3()?;
+        if !matches!(d, 64 | 128)
+            || heads != self.heads as usize
+            || cache.k.dims()[1..] != [self.kv_heads as usize, d]
+            || cache.v.dims() != cache.k.dims()
+        {
+            candle_core::bail!("paged attention layout mismatch")
+        }
         let meta = &self.metadata;
         let out = Tensor::zeros(q.shape(), q.dtype(), q.device())?;
         let stream = q.device().as_cuda_device()?.cuda_stream();
@@ -177,6 +188,7 @@ impl FlashPlan {
                 self.tiles,
                 self.heads,
                 self.kv_heads,
+                d as i32,
                 self.page_size,
                 stream.cu_stream().cast(),
                 message.as_mut_ptr(),
@@ -218,7 +230,8 @@ impl candle_core::InplaceOp1 for Scatter<'_> {
         pointer!(stream, slots, self.slots, i32);
         let (ptr, _write) = pool.as_cuda_slice_mut::<f16>()?.device_ptr_mut(&stream);
         let rows = i32::try_from(self.slots.dim(0)?).map_err(candle_core::Error::wrap)?;
-        let width = i32::try_from(self.k.dim(1)? * 64).map_err(candle_core::Error::wrap)?;
+        let width =
+            i32::try_from(self.k.dim(1)? * self.k.dim(2)?).map_err(candle_core::Error::wrap)?;
         // SAFETY: the private NHD pool is exclusively borrowed, slot ids were
         // validated on admission, and every slice lives through the stream launch.
         let err = unsafe {

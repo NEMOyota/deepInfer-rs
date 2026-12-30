@@ -1,4 +1,4 @@
-//! Qwen2 dense forward. Linear layers operate on packed token rows from the entire plan.
+//! Dense Qwen2 and Qwen3 forward. Linear layers operate on packed token rows from the entire plan.
 use crate::Kernels;
 use crate::attention::{Attention, Cache};
 use candle_core::{DType, Device, Result, Tensor};
@@ -27,20 +27,22 @@ pub struct Config {
     pub use_sliding_window: bool,
     pub rope_scaling: Option<serde_json::Value>,
     pub head_dim: Option<usize>,
+    pub attention_bias: Option<bool>,
     pub eos_token_id: Option<u32>,
 }
 impl Config {
     pub fn dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.model_type != "qwen2"
+        if !matches!(self.model_type.as_str(), "qwen2" | "qwen3")
             || self.hidden_act != "silu"
             || self.use_sliding_window
             || self.rope_scaling.is_some()
         {
             candle_core::bail!(
-                "requires dense Qwen2 with SiLU, standard RoPE and full causal attention"
+                "requires dense Qwen2 or Qwen3 with SiLU, standard RoPE and full causal attention"
             )
         }
         if self.num_key_value_heads == 0
@@ -53,11 +55,17 @@ impl Config {
             || !self
                 .num_attention_heads
                 .is_multiple_of(self.num_key_value_heads)
-            || !self.hidden_size.is_multiple_of(self.num_attention_heads)
+            || (self.head_dim.is_none()
+                && !self.hidden_size.is_multiple_of(self.num_attention_heads))
+            || self.dim() == 0
+            || self.num_attention_heads.checked_mul(self.dim()).is_none()
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.
+            || !self.rms_norm_eps.is_finite()
+            || self.rms_norm_eps <= 0.
             || !self.dim().is_multiple_of(2)
-            || self.head_dim.is_some_and(|d| d != self.dim())
         {
-            candle_core::bail!("invalid or unsupported Qwen2 dimensions")
+            candle_core::bail!("invalid Qwen model dimensions or normalization settings")
         }
         Ok(())
     }
@@ -65,6 +73,7 @@ impl Config {
 struct Layer {
     input: RmsNorm,
     post: RmsNorm,
+    qk_norm: Option<(RmsNorm, RmsNorm)>,
     q: Linear,
     k: Linear,
     v: Linear,
@@ -99,6 +108,13 @@ impl Model {
         let d = config.dim();
         let h = config.hidden_size;
         let kv = config.num_key_value_heads * d;
+        let q_width = config.num_attention_heads * d;
+        let qwen3 = config.model_type == "qwen3";
+        let projection = if config.attention_bias.unwrap_or(!qwen3) {
+            linear
+        } else {
+            linear_no_bias
+        };
         let device = vb.device().clone();
         let dtype = vb.dtype();
         let base = vb.pp("model");
@@ -131,10 +147,18 @@ impl Model {
             layers.push(Layer {
                 input: rms_norm(h, config.rms_norm_eps, layer.pp("input_layernorm"))?,
                 post: rms_norm(h, config.rms_norm_eps, layer.pp("post_attention_layernorm"))?,
-                q: linear(h, h, attn.pp("q_proj"))?,
-                k: linear(h, kv, attn.pp("k_proj"))?,
-                v: linear(h, kv, attn.pp("v_proj"))?,
-                o: linear_no_bias(h, h, attn.pp("o_proj"))?,
+                qk_norm: if qwen3 {
+                    Some((
+                        rms_norm(d, config.rms_norm_eps, attn.pp("q_norm"))?,
+                        rms_norm(d, config.rms_norm_eps, attn.pp("k_norm"))?,
+                    ))
+                } else {
+                    None
+                },
+                q: projection(h, q_width, attn.pp("q_proj"))?,
+                k: projection(h, kv, attn.pp("k_proj"))?,
+                v: projection(h, kv, attn.pp("v_proj"))?,
+                o: linear_no_bias(q_width, h, attn.pp("o_proj"))?,
                 gate: linear_no_bias(h, ff, mlp.pp("gate_proj"))?,
                 up: linear_no_bias(h, ff, mlp.pp("up_proj"))?,
                 down: linear_no_bias(ff, h, mlp.pp("down_proj"))?,
@@ -225,6 +249,14 @@ impl Model {
                 hidden.apply(&layer.k)?,
                 hidden.apply(&layer.v)?,
             );
+            let (q, k) = if let Some((qn, kn)) = &layer.qk_norm {
+                // The normalizers share weights across heads and run before RoPE.
+                let norm =
+                    |t: Tensor, op: &RmsNorm| t.reshape(((), d))?.apply(op)?.reshape(t.shape());
+                (norm(q, qn)?, norm(k, kn)?)
+            } else {
+                (q, k)
+            };
             let q = match attention {
                 #[cfg(feature = "flashinfer")]
                 crate::attention::AttentionPlan::Flash(f) if self.kernels == Kernels::Rotary => {
@@ -241,7 +273,7 @@ impl Model {
             let context = layer
                 .cache
                 .attend(attention, &q)?
-                .reshape((n, cfg.hidden_size))?;
+                .reshape((n, cfg.num_attention_heads * d))?;
             x = (x + context.apply(&layer.o)?)?;
             let hidden = x.apply(&layer.post)?;
             let gate = candle_nn::ops::silu(&hidden.apply(&layer.gate)?)?;
