@@ -150,6 +150,18 @@ __device__ __forceinline__ void copy16(uint4* smem, const uint4* source) {
                : "memory");
 }
 
+// Predicating the copy with ignore-src zero-fills inactive rows. Reading
+// the final valid row for every unused lane instead creates an expensive
+// duplicate load in a partial CTA. Keep a valid address for all lanes.
+__device__ __forceinline__ void copy_row(uint4* smem, const uint4* src, bool valid) {
+  asm volatile("{ .reg .pred pad; setp.eq.b32 pad, %2, 0; "
+               "cp.async.cg.shared.global [%0], [%1], 16, pad; }"
+               :
+               : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))), "l"(src),
+                 "r"(int(valid))
+               : "memory");
+}
+
 template <int Tiles, int Cols, int Parts, int Stages>
 __global__ void prefill_mm(const uint4* __restrict__ w, const half2* __restrict__ scale,
                            const uint4* __restrict__ x, half* __restrict__ y, int tokens, int width,
@@ -184,8 +196,9 @@ __global__ void prefill_mm(const uint4* __restrict__ w, const half2* __restrict_
 #pragma unroll
       for (int i = 0; i < Tiles; i += Cols) {
         const int j = i + c;
-        const int src = min(m + 8 * j + g, tokens - 1);
-        copy16(l.act[part][j] + lane, x + (src * kt + k) * 4 + (lane & 3));
+        const int row = m + 8 * j + g;
+        const int src = min(row, tokens - 1);
+        copy_row(l.act[part][j] + lane, x + (src * kt + k) * 4 + (lane & 3), row < tokens);
       }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");

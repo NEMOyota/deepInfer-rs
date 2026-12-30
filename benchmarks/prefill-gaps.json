@@ -1,0 +1,16 @@
+[
+  {"name":"m64","prompts":[64],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m65","prompts":[65],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m72","prompts":[72],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m96","prompts":[96],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m128","prompts":[128],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m129","prompts":[129],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m144","prompts":[144],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m192","prompts":[192],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m256","prompts":[256],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m257","prompts":[257],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m384","prompts":[384],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m385","prompts":[385],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m512","prompts":[512],"decode":3,"chunk":1024,"budget":1024,"pages":512},
+  {"name":"m513","prompts":[513],"decode":3,"chunk":1024,"budget":1024,"pages":512}
+]

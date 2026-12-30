@@ -304,7 +304,8 @@ mod tests {
             let weight =
                 Tensor::from_vec(dense, (n, k), &dev)?.to_dtype(candle_core::DType::F32)?;
             for m in [
-                1, 2, 5, 8, 9, 16, 25, 32, 33, 63, 64, 65, 128, 129, 256, 257, 512,
+                1, 2, 5, 8, 9, 16, 25, 32, 33, 63, 64, 65, 72, 96, 127, 128, 129, 136, 191, 255,
+                256, 257, 385, 512, 513,
             ] {
                 let x = Tensor::from_vec(
                     (0..m * k)

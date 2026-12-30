@@ -46,16 +46,16 @@ int main() {
 
   for (int n : {64, 1088}) {
     const int k = 384;
-    int M = 261;
+    constexpr int M = 513;
     uint8_t *raw, *pack, *act, *y;
     WHEN(cudaMalloc(&raw, n * k / 32 * 34));
     WHEN(cudaMalloc(&pack, n * k / 32 * 34));
     WHEN(cudaMalloc(&act, M * k * 2));
-    WHEN(cudaMalloc(&y, n * k * 2));
+    WHEN(cudaMalloc(&y, M * n * 2));
     WHEN(cudaMemset(raw, 1, n * k / 32 * 34));
     WHEN(cudaMemset(act, 9, M * k * 2));
     if (infer_q8_pack(uint64_t(raw), uint64_t(pack), n, k, 0)) return 2;
-    for (int m : {0, 1, 13, 32, 35, 63, 128, 129, 261}) {
+    for (int m : {0, 1, 13, 32, 33, 35, 63, 64, 65, 128, 129, 257, 261, M}) {
       if (infer_q8_linear(uint64_t(pack), m ? uint64_t(act) : 0, uint64_t(y), m, n, k, 0)) return 3;
       WHEN(cudaDeviceSynchronize());
     }

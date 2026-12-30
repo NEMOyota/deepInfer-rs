@@ -1,4 +1,4 @@
-"""Pair HTTP or replica benchmarks by exact case, repeat, seed and request slot.
+"""Pair HTTP, device or replica benchmarks by exact case, repeat, seed and request slot.
 
 Pass pairs of run directories in A B order. Each directory contains plan.json
 and raw.jsonl. The two arms must have run the same generator and checkpoint.
@@ -14,11 +14,20 @@ from pathlib import Path
 
 def read(root, plan):
     out = {}
+    captures = None
     for line in (root / "raw.jsonl").read_text().splitlines():
         row = json.loads(line)
+        if "replay_total" in row:
+            if row["free_pages"] != row["pages"]:
+                raise ValueError(f"page leak in {root}")
+            after = tuple(row["replay_total"][key] for key in ("primed", "captures"))
+            late = after != captures
+            captures = after
+        else:
+            late = row["late"]
         if row["warmup"] or row.get("preload"):
             continue
-        if row["late"]:
+        if late:
             raise ValueError(f"late graph capture in {root}")
         case = row["case"]
         spec = plan[case]
