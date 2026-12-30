@@ -29,6 +29,7 @@ pub struct Sequence {
     pending: Option<Token>,
     last_service: Id,
     pages: Vec<PageHandle>,
+    prefix_cursor: Option<PageHandle>,
 }
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -210,6 +211,7 @@ impl<B: Backend> Engine<B> {
                 request,
                 state: RequestState::Waiting,
                 pages: Vec::new(),
+                prefix_cursor: None,
                 progress: Progress::default(),
                 output: VecDeque::new(),
                 pending: None,
@@ -295,14 +297,19 @@ impl<B: Backend> Engine<B> {
             s.progress.computed += item.tokens.len();
             s.progress.kv_valid = s.progress.computed;
             let sz = self.limits.page_size;
-            for page in item.start / sz..s.progress.kv_valid.min(s.request.prompt.len()) / sz {
-                self.cache.publish(
-                    &self.limits.namespace,
-                    &s.request.prompt[..(page + 1) * sz],
-                    s.pages[page],
-                    self.limits.prefix_pages,
-                    &mut self.kv,
-                );
+            if self.limits.prefix_pages > 0 {
+                for page in item.start / sz..s.progress.kv_valid.min(s.request.prompt.len()) / sz {
+                    if page > 0 && s.prefix_cursor.is_none() {
+                        break;
+                    }
+                    s.prefix_cursor = self.cache.publish(
+                        s.prefix_cursor,
+                        &s.request.prompt[page * sz..(page + 1) * sz],
+                        s.pages[page],
+                        self.limits.prefix_pages,
+                        &mut self.kv,
+                    );
+                }
             }
             if let Some(t) = tokens[&id] {
                 s.pending = Some(t);
@@ -364,6 +371,10 @@ impl<B: Backend> Engine<B> {
             assert!(ok)
         }
     }
+    /// Read-only routing hint. Admission looks up the prefix again under ownership.
+    pub fn cached_tokens(&self, prompt: &[Token]) -> usize {
+        self.cache.cached_tokens(prompt, self.limits.page_size)
+    }
     pub fn clear_prefix(&mut self) {
         while self.cache.evict(&mut self.kv) {}
     }
@@ -379,9 +390,7 @@ impl<B: Backend> Engine<B> {
             };
             let s = self.sequences.get_mut(&id).unwrap();
             let size = self.limits.page_size;
-            let mut pages = self
-                .cache
-                .lookup(&self.limits.namespace, &s.request.prompt, size);
+            let mut pages = self.cache.lookup(&s.request.prompt, size);
             for h in &pages {
                 assert!(self.kv.retain(*h, Reference::Owner))
             }
@@ -396,6 +405,7 @@ impl<B: Backend> Engine<B> {
             s.progress.reused = pages.len() * size;
             s.progress.computed = s.progress.reused;
             s.progress.kv_valid = s.progress.reused;
+            s.prefix_cursor = pages.last().copied();
             pages.extend(private);
             self.waiting.pop_front();
             s.pages = pages;
