@@ -44,6 +44,12 @@ pub struct Limits {
     pub active: usize,
     pub work_tokens: usize,
     pub chunk: usize,
+    /// Tighter total token limit when both phases can make progress in one
+    /// step. Zero retains the ordinary work budget.
+    pub mixed_budget: usize,
+    /// Reserve token slots for runnable decodes, leaving at least one
+    /// prompt token eligible. A configured cost limit still wins.
+    pub reserve_decode: bool,
     pub prefix_pages: usize,
     /// Max admission turns to wait for another request computing a shared prefix.
     /// Zero keeps ordinary independent admission.
@@ -66,6 +72,8 @@ impl Default for Limits {
             active: 8,
             work_tokens: 64,
             chunk: 16,
+            mixed_budget: 0,
+            reserve_decode: false,
             prefix_pages: 0,
             prefix_wait_steps: 0,
             prefix_min_saved: 0,

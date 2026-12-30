@@ -26,18 +26,39 @@ pub(super) fn select(
     limits: &Limits,
     capabilities: Capabilities,
 ) -> Vec<BatchItem> {
-    let mut remaining = limits.work_tokens;
     let mut items = Vec::new();
     let mut candidates: Vec<_> = sequences
         .values()
-        .filter(|s| s.state == RequestState::Active)
+        .filter(|s| s.state == RequestState::Active && s.output.len() < limits.output)
         .collect();
     candidates.sort_by_key(|s| (s.last_service, s.request.id));
+    let mut remaining = limits.work_tokens;
+    let mut reserved = 0;
+    if capabilities.mixed && (limits.reserve_decode || limits.mixed_budget > 0) {
+        let decodes = candidates.iter().filter(|s| s.pending.is_some()).count();
+        if decodes > 0 && decodes < candidates.len() {
+            if limits.mixed_budget > 0 {
+                remaining = remaining.min(limits.mixed_budget);
+            }
+            if limits.reserve_decode {
+                // At width one the original oldest-first order breaks the tie.
+                reserved = decodes.min(remaining - 1);
+            }
+        }
+    }
     for s in candidates {
-        if s.output.len() >= limits.output {
+        // Keep row order. Release each reservation at its turn, even if
+        // the cost model then rejects the row.
+        let available = if s.pending.is_some() {
+            reserved = reserved.saturating_sub(1);
+            remaining
+        } else {
+            remaining - reserved
+        };
+        if available == 0 {
             continue;
         }
-        let i = item(s, remaining.min(limits.chunk), limits.page_size);
+        let i = item(s, available.min(limits.chunk), limits.page_size);
         if !capabilities.mixed
             && items
                 .first()

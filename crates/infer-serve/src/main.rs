@@ -39,6 +39,10 @@ struct Settings {
     active: Option<usize>,
     chunk: Option<usize>,
     budget: Option<usize>,
+    #[serde(default)]
+    mixed_budget: usize,
+    #[serde(default)]
+    reserve_decode: bool,
     context: Option<usize>,
     #[serde(default)]
     prefix_pages: usize,
@@ -84,6 +88,8 @@ impl Settings {
             active,
             chunk,
             work_tokens: budget,
+            mixed_budget: self.mixed_budget,
+            reserve_decode: self.reserve_decode,
             prefix_pages: self.prefix_pages,
             prefix_wait_steps: self.prefix_wait_steps,
             prefix_min_saved: self.prefix_min_saved,
