@@ -66,39 +66,51 @@ __device__ __forceinline__ void mma(float4& sum, uint2 a, uint2 b, u32 x, u32 y)
     : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(x), "r"(y));
 }
 
-template<int Warps>
+template<int Tiles,int Warps=8>
 __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ scale,
                          const uint4* __restrict__ x, half* __restrict__ y,
                          int tokens, int width, int kt) {
   const int lane = threadIdx.x & 31, g = lane >> 2;
   const int warp = threadIdx.x >> 5;
-  const int m = blockIdx.y * 8;
+  const int m = blockIdx.y * 8 * Tiles;
   const int n = blockIdx.x * 16;
-  const int src_row = min(m + g, tokens-1);
-  float4 sum = make_float4(0,0,0,0);
+  float4 sum[Tiles] = {};
   for (int k = warp; k < kt; k += Warps) {
     const int t = blockIdx.x * kt + k;
     const uint4 v = w[t*32 + lane];
     const half2 d = scale[t*8 + g];
-    const uint4 b = x[(src_row*kt + k)*4 + (lane & 3)];
-    mma(sum, expand4(v.x,d.x), expand4(v.y,d.y), b.x, b.y);
-    mma(sum, expand4(v.z,d.x), expand4(v.w,d.y), b.z, b.w);
+    uint4 b[Tiles];
+    #pragma unroll
+    for (int j=0; j<Tiles; ++j) {
+      const int src_row = min(m + g + 8*j, tokens-1);
+      b[j] = x[(src_row*kt + k)*4 + (lane & 3)];
+    }
+    const uint2 a0=expand4(v.x,d.x), a1=expand4(v.y,d.y);
+    const uint2 a2=expand4(v.z,d.x), a3=expand4(v.w,d.y);
+    #pragma unroll
+    for (int j=0; j<Tiles; ++j) {
+      mma(sum[j], a0, a1, b[j].x, b[j].y);
+      mma(sum[j], a2, a3, b[j].z, b[j].w);
+    }
   }
-  __shared__ float buf[4][Warps][32];
-  buf[0][warp][lane] = sum.x;
-  buf[1][warp][lane] = sum.y;
-  buf[2][warp][lane] = sum.z;
-  buf[3][warp][lane] = sum.w;
+  __shared__ float buf[Tiles][4][Warps][32];
+  #pragma unroll
+  for (int j=0; j<Tiles; ++j) {
+    buf[j][0][warp][lane] = sum[j].x;
+    buf[j][1][warp][lane] = sum[j].y;
+    buf[j][2][warp][lane] = sum[j].z;
+    buf[j][3][warp][lane] = sum[j].w;
+  }
   __syncthreads();
   // Assign one thread per valid result. Half-warps write contiguous channels.
-  if (threadIdx.x < 128) {
-    const int r=threadIdx.x/16, c=threadIdx.x%16;
+  for (int off=threadIdx.x; off<128*Tiles; off+=32*Warps) {
+    const int r=off/16, c=off%16;
     if (m+r<tokens) {
       const int j=(c/8)*2 + r%2;
-      const int i=(c%8)*4 + r/2;
+      const int i=(c%8)*4 + (r%8)/2;
       float total=0;
       #pragma unroll
-      for(int p=0;p<Warps;++p) total+=buf[j][p][i];
+      for(int p=0;p<Warps;++p) total+=buf[r/8][j][p][i];
       y[(m+r)*width + n+c]=__float2half_rn(total);
     }
   }
@@ -126,8 +138,11 @@ extern "C" const char* infer_q8_linear(uint64_t weights, uint64_t x, uint64_t ds
     unpack<<<(n/16*(k/32)+7)/8,256,0,stream>>>(
       w,scales,reinterpret_cast<uint4*>(dst),n/16,k/32);
   } else {
-    small_mm<8><<<dim3(n/16,(m+7)/8),256,0,stream>>>(
-      w,scales,reinterpret_cast<const uint4*>(x),reinterpret_cast<half*>(dst),m,n,k/32);
+    auto* act=reinterpret_cast<const uint4*>(x);
+    auto* out=reinterpret_cast<half*>(dst);
+    if (m<=8) small_mm<1><<<n/16,256,0,stream>>>(w,scales,act,out,m,n,k/32);
+    else if (m<=16) small_mm<2><<<n/16,256,0,stream>>>(w,scales,act,out,m,n,k/32);
+    else small_mm<4><<<dim3(n/16,(m+31)/32),256,0,stream>>>(w,scales,act,out,m,n,k/32);
   }
   return status();
 }

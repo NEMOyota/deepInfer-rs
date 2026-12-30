@@ -130,7 +130,7 @@ impl Module for Q8 {
         {
             candle_core::bail!("incompatible Q8 input")
         }
-        if m <= 32 {
+        if m <= 64 {
             self.dispatch(Some(x), m)
         } else {
             x.matmul(&self.dense()?.t()?)
@@ -166,7 +166,7 @@ mod tests {
             assert_eq!(matrix.dense()?.flatten_all()?.to_vec1::<f16>()?, dense);
             let weight =
                 Tensor::from_vec(dense, (n, k), &dev)?.to_dtype(candle_core::DType::F32)?;
-            for m in [1, 2, 5, 8, 9, 16, 25, 32, 33, 128] {
+            for m in [1, 2, 5, 8, 9, 16, 25, 32, 33, 63, 64, 65, 128] {
                 let x = Tensor::from_vec(
                     (0..m * k)
                         .map(|i| f16::from_f32((((i * 71 + i / 163) % 89) as f32 - 44.) / 256.))
@@ -179,7 +179,7 @@ mod tests {
                 // shapes also require bit equality with an ordinary dense F16 call.
                 let actual = x.apply(&matrix)?;
                 let fused = matrix.dispatch(Some(&x), m)?;
-                let expected = if m <= 32 {
+                let expected = if m <= 64 {
                     fused.clone()
                 } else {
                     x.matmul(&weight.to_dtype(candle_core::DType::F16)?.t()?)?
