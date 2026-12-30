@@ -182,6 +182,20 @@ impl Model {
     pub(crate) fn kernel_mode(&self) -> Kernels {
         self.kernels
     }
+    fn swiglu(&self, gate: Tensor, up: Tensor) -> Result<Tensor> {
+        // Qwen3 uses the wider SiLU intermediate. Keep the original Qwen2
+        // numerical contract until its precision option is selected explicitly.
+        if gate.dtype() == DType::F16 && self.config.model_type == "qwen3" {
+            #[cfg(feature = "flashinfer")]
+            if self.kernels != Kernels::Reference {
+                return crate::flash::swiglu(&gate, &up);
+            }
+            let activated = gate.to_dtype(DType::F32)?.silu()?.to_dtype(DType::F16)?;
+            return activated * up;
+        }
+        gate.silu()? * up
+    }
+
     pub fn forward(&self, plan: &BatchPlan) -> Result<Option<Tensor>> {
         let ids: Vec<_> = plan
             .items
@@ -276,8 +290,8 @@ impl Model {
                 .reshape((n, cfg.num_attention_heads * d))?;
             x = (x + context.apply(&layer.o)?)?;
             let hidden = x.apply(&layer.post)?;
-            let gate = candle_nn::ops::silu(&hidden.apply(&layer.gate)?)?;
-            x = (x + (gate * hidden.apply(&layer.up)?)?.apply(&layer.down)?)?;
+            let intermediate = self.swiglu(hidden.apply(&layer.gate)?, hidden.apply(&layer.up)?)?;
+            x = (x + intermediate.apply(&layer.down)?)?;
         }
         let Some(idx) = indices else { return Ok(None) };
         Ok(Some(

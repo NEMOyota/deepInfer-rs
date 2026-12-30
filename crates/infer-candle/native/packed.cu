@@ -77,3 +77,24 @@ extern "C" const char* infer_rotary(uint64_t q, uint64_t k, uint64_t v, uint64_t
   const auto err = cudaGetLastError();
   return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
 }
+
+// Match eager SwiGLU: SiLU uses float intermediates and rounds to half once
+// before the product. A half exp loses the entire tail below about -11.09.
+namespace {
+__global__ void swiglu_f32(const half* gate, const half* up, half* out, size_t length) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < length) {
+    const float x = __half2float(gate[i]);
+    const half activated = __float2half_rn(x / (1.f + expf(-x)));
+    out[i] = __hmul(activated, up[i]);
+  }
+}
+}  // namespace
+
+extern "C" const char* infer_swiglu(uint64_t gate, uint64_t up, uint64_t out, size_t length,
+                                    cudaStream_t stream) {
+  swiglu_f32<<<(length + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const half*>(gate),
+      reinterpret_cast<const half*>(up), reinterpret_cast<half*>(out), length);
+  const auto err = cudaGetLastError();
+  return err == cudaSuccess ? nullptr : cudaGetErrorString(err);
+}
