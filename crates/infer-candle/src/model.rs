@@ -1,9 +1,10 @@
 //! Dense Qwen2 and Qwen3 forward. Linear layers operate on packed token rows from the entire plan.
 use crate::Kernels;
 use crate::attention::{Attention, Cache};
+use crate::checkpoint::Weights;
 use crate::shard::Parallel;
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{Embedding, Linear, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm};
+use candle_nn::{Embedding, Linear, RmsNorm};
 use infer_core::BatchPlan;
 use serde::Deserialize;
 
@@ -99,7 +100,7 @@ pub struct Model {
 impl Model {
     pub fn load(
         mut config: Config,
-        vb: VarBuilder<'_>,
+        vb: Weights<'_>,
         pages: usize,
         page_size: usize,
         attention: Attention,
@@ -124,8 +125,12 @@ impl Model {
         let device = vb.device().clone();
         let dtype = vb.dtype();
         let base = vb.pp("model");
-        let embed = embedding(config.vocab_size, h, base.pp("embed_tokens"))?;
-        let norm = rms_norm(h, config.rms_norm_eps, base.pp("norm"))?;
+        let embed = Embedding::new(
+            base.pp("embed_tokens")
+                .get(&[config.vocab_size, h], "weight", None)?,
+            h,
+        );
+        let norm = base.pp("norm").norm(h, config.rms_norm_eps)?;
         let projection = parallel.projection;
         let head = if projection == crate::Projection::Sharded {
             let (rank, world) = parallel.rank_world();
@@ -139,7 +144,11 @@ impl Model {
         } else if config.tie_word_embeddings {
             Linear::new(embed.embeddings().clone(), None)
         } else {
-            linear_no_bias(h, config.vocab_size, vb.pp("lm_head"))?
+            Linear::new(
+                vb.pp("lm_head")
+                    .get(&[config.vocab_size, h], "weight", None)?,
+                None,
+            )
         };
         let rows = pages
             .checked_mul(page_size)
@@ -161,12 +170,14 @@ impl Model {
             let mlp = layer.pp("mlp");
             let ff = config.intermediate_size;
             layers.push(Layer {
-                input: rms_norm(h, config.rms_norm_eps, layer.pp("input_layernorm"))?,
-                post: rms_norm(h, config.rms_norm_eps, layer.pp("post_attention_layernorm"))?,
+                input: layer.pp("input_layernorm").norm(h, config.rms_norm_eps)?,
+                post: layer
+                    .pp("post_attention_layernorm")
+                    .norm(h, config.rms_norm_eps)?,
                 qk_norm: if qwen3 {
                     Some((
-                        rms_norm(d, config.rms_norm_eps, attn.pp("q_norm"))?,
-                        rms_norm(d, config.rms_norm_eps, attn.pp("k_norm"))?,
+                        attn.pp("q_norm").norm(d, config.rms_norm_eps)?,
+                        attn.pp("k_norm").norm(d, config.rms_norm_eps)?,
                     ))
                 } else {
                     None

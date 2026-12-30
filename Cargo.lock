@@ -735,8 +735,10 @@ dependencies = [
  "half",
  "infer-core",
  "libc",
+ "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

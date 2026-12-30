@@ -144,8 +144,16 @@ impl CandleBackend {
         } else {
             DType::F32
         };
-        let vb = checkpoint::weights(dir, dtype, &device)?;
-        let model = Model::load(config, vb, pages, page_size, attention, kernels, parallel)?;
+        let weights = checkpoint::Checkpoint::open(dir, dtype, &device)?;
+        let model = Model::load(
+            config,
+            weights.root(),
+            pages,
+            page_size,
+            attention,
+            kernels,
+            parallel,
+        )?;
         Ok(Self {
             #[cfg(feature = "flashinfer")]
             replay: None,

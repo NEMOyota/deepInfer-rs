@@ -1,7 +1,8 @@
 //! Tensor-parallel geometry. Narrow projection weights before H2D. Both Q and KV
 //! are assigned in contiguous head ranges so each local query group is complete.
-use candle_core::{Device, Result, Tensor};
-use candle_nn::{Linear, VarBuilder};
+use crate::checkpoint::{Slice, Weights};
+use candle_core::{Result, Tensor};
+use candle_nn::Linear;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Partition {
@@ -41,52 +42,35 @@ impl Partition {
         })
     }
 
-    fn part(&self, t: &Tensor, axis: usize, dev: &Device) -> Result<Tensor> {
-        let width = t.dim(axis)?;
-        if !width.is_multiple_of(self.parts) {
-            candle_core::bail!("non-divisible partition")
-        }
-        let n = width / self.parts;
-        // narrow(0) may be contiguous and still backed by the full matrix.
-        // to_device() copies the storage, so force a compact allocation here.
-        t.narrow(axis, n * self.part, n)?
-            .force_contiguous()?
-            .to_device(dev)
+    fn slice(self, axis: usize) -> Option<Slice> {
+        (self.parts > 1).then_some(Slice {
+            axis,
+            rank: self.part,
+            parts: self.parts,
+        })
     }
 
     pub(crate) fn column(
         &self,
-        vb: VarBuilder<'_>,
+        vb: Weights<'_>,
         h: usize,
         out: usize,
         bias: bool,
     ) -> Result<Linear> {
-        if self.parts == 1 {
-            return if bias {
-                candle_nn::linear(h, out, vb)
-            } else {
-                candle_nn::linear_no_bias(h, out, vb)
-            };
-        }
-        let device = vb.device().clone();
-        let host = vb.set_device(Device::Cpu);
-        let w = self.part(&host.get((out, h), "weight")?, 0, &device)?;
+        let w = vb.get(&[out, h], "weight", self.slice(0))?;
         let b = if bias {
-            Some(self.part(&host.get(out, "bias")?, 0, &device)?)
+            Some(vb.get(&[out], "bias", self.slice(0))?)
         } else {
             None
         };
         Ok(Linear::new(w, b))
     }
 
-    pub(crate) fn row(&self, vb: VarBuilder<'_>, h: usize, out: usize) -> Result<Linear> {
-        if self.parts == 1 {
-            return candle_nn::linear_no_bias(h, out, vb);
-        }
-        let device = vb.device().clone();
-        let host = vb.set_device(Device::Cpu);
-        let w = self.part(&host.get((out, h), "weight")?, 1, &device)?;
-        Ok(Linear::new(w, None))
+    pub(crate) fn row(&self, vb: Weights<'_>, h: usize, out: usize) -> Result<Linear> {
+        Ok(Linear::new(
+            vb.get(&[out, h], "weight", self.slice(1))?,
+            None,
+        ))
     }
 }
 
@@ -218,12 +202,15 @@ mod tests {
         use std::collections::HashMap;
         let d = &Device::Cpu;
         let weight = |n| Tensor::arange(0f32, n as f32, d);
-        let vars = HashMap::from([
+        let vars: HashMap<String, Tensor> = HashMap::from([
             ("first.weight".into(), weight(32)?.reshape((8, 4))?),
             ("first.bias".into(), weight(8)?),
             ("second.weight".into(), weight(24)?.reshape((3, 8))?),
         ]);
-        let vb = VarBuilder::from_tensors(vars, DType::F32, d);
+        let dir = tempfile::tempdir()?;
+        candle_core::safetensors::save(&vars, dir.path().join("model.safetensors"))?;
+        let checkpoint = crate::checkpoint::Checkpoint::open(dir.path(), DType::F32, d)?;
+        let vb = checkpoint.root();
         let x = weight(12)?.reshape((3, 4))?;
         let project = |world, rank| {
             let split = Partition::new(world, rank, 8)?;

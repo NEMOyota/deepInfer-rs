@@ -15,6 +15,7 @@ infer-core = { path = "../infer-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 half = "2"
+safetensors = "=0.8.0"
 cudarc = { version = "=0.19.10", default-features = false, features = ["nccl-02027"], optional = true }
 libc = { version = "0.2", optional = true }
 
@@ -26,3 +27,6 @@ required-features = ["parallel"]
 [[example]]
 name = "device_replicas"
 required-features = ["parallel"]
+
+[dev-dependencies]
+tempfile = "3"
