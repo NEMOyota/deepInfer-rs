@@ -99,7 +99,7 @@ impl Q8 {
             };
             if let Some(input) = x {
                 pointer!(stream, act, input, f16);
-                if act % 16 != 0 {
+                if !act.is_multiple_of(16) {
                     candle_core::bail!("Q8 needs aligned activations")
                 }
                 run(act)?;
