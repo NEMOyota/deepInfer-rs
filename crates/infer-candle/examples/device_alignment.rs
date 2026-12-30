@@ -35,6 +35,7 @@ struct Case {
     budget: usize,
     prompts: Vec<usize>,
     decode: usize,
+    #[serde(default)]
     probes: Vec<(u64, usize)>,
 }
 
@@ -77,7 +78,11 @@ impl Backend for Teacher {
     }
 }
 
-fn schedule(raw: &[Window], config: &[Case]) -> Result<Vec<(String, BatchPlan)>, Box<dyn Error>> {
+fn schedule(
+    raw: &[Window],
+    config: &[Case],
+    export: bool,
+) -> Result<Vec<(String, BatchPlan)>, Box<dyn Error>> {
     let first = config.first().ok_or("empty plan")?;
     let limits = Limits {
         pages: first.pages.unwrap_or(2048),
@@ -141,6 +146,10 @@ fn schedule(raw: &[Window], config: &[Case]) -> Result<Vec<(String, BatchPlan)>,
         }
         let mut steps = engine.backend().plans.take();
         assert_eq!(steps.len(), window.jobs);
+        if export && window.round == 1 {
+            selected.extend(steps.into_iter().map(|p| (c.name.clone(), p)));
+            continue;
+        }
         if window.round != 1 || c.probes.is_empty() {
             continue;
         }
@@ -162,7 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, weights, mode, baseline, plan, prefix] = args.as_slice() else {
         return Err(
-            "usage: device_alignment WEIGHTS BACKEND BASELINE.jsonl PROBES.json OUTPUT_PREFIX"
+            "usage: device_alignment WEIGHTS BACKEND BASELINE.jsonl PROBES.json OUTPUT_PREFIX\n       device_alignment --export geometry BASELINE.jsonl PLAN.json OUT.jsonl"
                 .into(),
         );
     };
@@ -171,7 +180,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .lines()
         .map(|line| Ok(serde_json::from_str(&line?)?))
         .collect::<Result<_, Box<dyn Error>>>()?;
-    let steps = schedule(&raw, &config)?;
+    let export = weights == "--export" && mode == "geometry";
+    let steps = schedule(&raw, &config, export)?;
+    if export {
+        // Keep the batch geometry only. Independent backends must consume
+        // their own greedy tokens, including requests that fork at step zero.
+        let mut f = BufWriter::new(File::create_new(prefix)?);
+        for (case, p) in steps {
+            let rows = p
+                .items
+                .iter()
+                .map(|i| (i.id, i.start, i.tokens.len(), i.sample))
+                .collect::<Vec<_>>();
+            writeln!(f, "{}", json!({"case":case,"rows":rows}))?;
+        }
+        f.flush()?;
+        return Ok(());
+    }
     let pages = config[0].pages.unwrap_or(2048);
     let mut model = common::load(weights, mode, pages, 16, true)?;
     let mut file = BufWriter::new(File::create_new(format!("{prefix}.f32"))?);
