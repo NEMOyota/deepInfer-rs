@@ -1,10 +1,9 @@
 //! Dense Qwen2 and Qwen3 forward. Linear layers operate on packed token rows from the entire plan.
 use crate::Kernels;
 use crate::attention::{Attention, Cache};
+use crate::shard::Parallel;
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{
-    Embedding, Linear, RmsNorm, VarBuilder, embedding, linear, linear_no_bias, rms_norm,
-};
+use candle_nn::{Embedding, Linear, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm};
 use infer_core::BatchPlan;
 use serde::Deserialize;
 
@@ -94,15 +93,17 @@ pub struct Model {
     sin: Tensor,
     attention: Attention,
     kernels: Kernels,
+    parallel: Parallel,
 }
 impl Model {
     pub fn load(
-        config: Config,
+        mut config: Config,
         vb: VarBuilder<'_>,
         pages: usize,
         page_size: usize,
         attention: Attention,
         kernels: Kernels,
+        parallel: Parallel,
     ) -> Result<Self> {
         config.validate()?;
         let d = config.dim();
@@ -110,11 +111,15 @@ impl Model {
         let kv = config.num_key_value_heads * d;
         let q_width = config.num_attention_heads * d;
         let qwen3 = config.model_type == "qwen3";
-        let projection = if config.attention_bias.unwrap_or(!qwen3) {
-            linear
-        } else {
-            linear_no_bias
-        };
+        let bias = config.attention_bias.unwrap_or(!qwen3);
+        let shard = parallel.layout(
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            config.intermediate_size,
+        )?;
+        config.head_dim = Some(d);
+        config.num_attention_heads = shard.q_heads;
+        config.num_key_value_heads = shard.kv_heads;
         let device = vb.device().clone();
         let dtype = vb.dtype();
         let base = vb.pp("model");
@@ -155,13 +160,13 @@ impl Model {
                 } else {
                     None
                 },
-                q: projection(h, q_width, attn.pp("q_proj"))?,
-                k: projection(h, kv, attn.pp("k_proj"))?,
-                v: projection(h, kv, attn.pp("v_proj"))?,
-                o: linear_no_bias(q_width, h, attn.pp("o_proj"))?,
-                gate: linear_no_bias(h, ff, mlp.pp("gate_proj"))?,
-                up: linear_no_bias(h, ff, mlp.pp("up_proj"))?,
-                down: linear_no_bias(ff, h, mlp.pp("down_proj"))?,
+                q: shard.q.column(attn.pp("q_proj"), h, q_width, bias)?,
+                k: shard.kv.column(attn.pp("k_proj"), h, kv, bias)?,
+                v: shard.kv.column(attn.pp("v_proj"), h, kv, bias)?,
+                o: shard.q.row(attn.pp("o_proj"), q_width, h)?,
+                gate: shard.q.column(mlp.pp("gate_proj"), h, ff, false)?,
+                up: shard.q.column(mlp.pp("up_proj"), h, ff, false)?,
+                down: shard.q.row(mlp.pp("down_proj"), ff, h)?,
                 cache: Cache::new(rows, config.num_key_value_heads, d, dtype, &device, kernels)?,
             });
         }
@@ -176,6 +181,7 @@ impl Model {
             sin,
             attention,
             kernels,
+            parallel,
         })
     }
     #[cfg(feature = "flashinfer")]
@@ -288,10 +294,10 @@ impl Model {
                 .cache
                 .attend(attention, &q)?
                 .reshape((n, cfg.num_attention_heads * d))?;
-            x = (x + context.apply(&layer.o)?)?;
+            x = (x + self.parallel.reduce(context.apply(&layer.o)?)?)?;
             let hidden = x.apply(&layer.post)?;
             let intermediate = self.swiglu(hidden.apply(&layer.gate)?, hidden.apply(&layer.up)?)?;
-            x = (x + intermediate.apply(&layer.down)?)?;
+            x = (x + self.parallel.reduce(intermediate.apply(&layer.down)?)?)?;
         }
         let Some(idx) = indices else { return Ok(None) };
         Ok(Some(

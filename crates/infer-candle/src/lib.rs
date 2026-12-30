@@ -6,6 +6,7 @@ mod flash;
 mod model;
 #[cfg(feature = "flashinfer")]
 mod replay;
+mod shard;
 #[derive(Default, Clone, Copy, Debug, serde::Serialize)]
 pub struct ReplayStats {
     pub primed: u64,
@@ -63,6 +64,26 @@ impl CandleBackend {
         page_size: usize,
         kernels: Kernels,
     ) -> Result<Self> {
+        Self::load_rank(
+            dir,
+            device,
+            attention,
+            pages,
+            page_size,
+            kernels,
+            shard::Parallel::default(),
+        )
+    }
+
+    fn load_rank(
+        dir: &Path,
+        device: Device,
+        attention: Attention,
+        pages: usize,
+        page_size: usize,
+        kernels: Kernels,
+        parallel: shard::Parallel,
+    ) -> Result<Self> {
         if kernels != Kernels::Reference && attention != Attention::FlashInfer {
             candle_core::bail!("device kernels require FlashInfer")
         }
@@ -109,7 +130,7 @@ impl CandleBackend {
             DType::F32
         };
         let vb = checkpoint::weights(dir, dtype, &device)?;
-        let model = Model::load(config, vb, pages, page_size, attention, kernels)?;
+        let model = Model::load(config, vb, pages, page_size, attention, kernels, parallel)?;
         Ok(Self {
             #[cfg(feature = "flashinfer")]
             replay: None,
