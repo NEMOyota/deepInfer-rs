@@ -19,6 +19,11 @@ def metrics(row):
     assert row["jobs"] > 0 and row["free_pages"] == 2048
     assert len(at) == len(row["tokens"]) == len(row["prompts"])
     assert row["work"] == sum(row["prompts"]) + len(at) * (row["decode"] - 1)
+    return timing(row)
+
+
+def timing(row):
+    at = row["at_us"]
     assert row["wall_us"] and all(
         len(seq) == len(ts) == row["decode"] and ts == sorted(ts)
         and 0 <= ts[0] <= ts[-1] <= row["wall_us"] for seq, ts in zip(row["tokens"], at)

@@ -22,3 +22,7 @@ libc = { version = "0.2", optional = true }
 name = "infer-worker"
 path = "src/bin/infer-worker.rs"
 required-features = ["parallel"]
+
+[[example]]
+name = "device_replicas"
+required-features = ["parallel"]

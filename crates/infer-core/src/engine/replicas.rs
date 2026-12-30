@@ -50,6 +50,16 @@ impl<B: Backend> ReplicaSet<B> {
         })
     }
 
+    /// Switch the admission policy only between drained bursts.
+    pub fn set_routing(&mut self, policy: Routing) -> Result<(), &'static str> {
+        if !self.owners.is_empty() || self.inflight() {
+            return Err("cannot reset routing with outstanding requests");
+        }
+        self.policy = policy;
+        self.next = 0;
+        Ok(())
+    }
+
     pub fn engines(&self) -> &[Engine<B>] {
         &self.engines
     }
