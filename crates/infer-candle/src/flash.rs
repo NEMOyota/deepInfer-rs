@@ -52,7 +52,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 pub(super) struct FlashPlan {
-    metadata: Tensor,
+    pub(crate) metadata: Tensor,
     slots: Option<Tensor>,
     batch: i32,
     indices: i32,
@@ -68,6 +68,7 @@ impl FlashPlan {
         kv_heads: usize,
         device: &candle_core::Device,
         kernels: crate::Kernels,
+        reserved: Option<usize>,
     ) -> Result<Self> {
         let to_i32 = |n: usize| i32::try_from(n).map_err(candle_core::Error::wrap);
         let mut qo = vec![0];
@@ -94,6 +95,14 @@ impl FlashPlan {
                 requests.push(to_i32(r)?);
                 tiles.push(to_i32(tile)?)
             }
+        }
+        if let Some(limit) = reserved {
+            if pages.len() > limit {
+                candle_core::bail!("page indirection capacity exceeded")
+            }
+            // kv indptr carries the actual page count; reserve a stable offset for
+            // the tile schedule and scatter destinations during graph replay.
+            pages.resize(limit, 0);
         }
         let ni = to_i32(pages.len())?;
         let nt = to_i32(tiles.len())?;

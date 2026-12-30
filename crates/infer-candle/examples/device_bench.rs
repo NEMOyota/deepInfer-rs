@@ -33,7 +33,7 @@ fn burst(
     e: &mut Engine<CandleBackend>,
     c: &Case,
     backend: &str,
-    round: usize,
+    round: i32,
     base: u64,
 ) -> Result<(), Box<dyn Error>> {
     let count = c.prompts.len();
@@ -51,6 +51,7 @@ fn burst(
         .collect();
     let mut at = vec![Vec::with_capacity(c.decode); count];
     let mut outputs = vec![Vec::with_capacity(c.decode); count];
+    let prior = e.backend().replay_stats();
     let before = (e.metrics.jobs, e.metrics.work);
     let start = Instant::now();
     for request in requests {
@@ -97,12 +98,16 @@ fn burst(
     println!(
         "{}",
         json!({
-            "case": c.name, "backend": backend, "round":round, "warmup":round==0,
+            "case": c.name, "backend": backend, "round":round, "warmup":round<=0,
             "prompts":c.prompts, "decode":c.decode, "wall_us":end, "tokens":outputs, "at_us":at,
             "jobs":e.metrics.jobs-before.0, "work":e.metrics.work-before.1,
-            "peak_pages":e.kv().peak, "free_pages":e.kv().free(),
+            "peak_pages":e.kv().peak, "free_pages":e.kv().free(), "replay_total": e.backend().replay_stats(),
         })
     );
+    let now = e.backend().replay_stats();
+    if round > 0 && (prior.captures != now.captures || prior.primed != now.primed) {
+        return Err(format!("late graph preparation during {} round {round}", c.name).into());
+    }
     Ok(())
 }
 
@@ -110,10 +115,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, dir, backend, plan, repeats] = args.as_slice() else {
         return Err(
-            "usage: device_bench WEIGHTS cpu|cuda|flash|scatter|rotary PLAN.json REPEATS".into(),
+            "usage: device_bench WEIGHTS cpu|cuda|flash|scatter|rotary|graph PLAN.json REPEATS"
+                .into(),
         );
     };
-    let repeats: usize = repeats.parse()?;
+    let repeats: i32 = repeats.parse()?;
     let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(plan)?)?;
     let first = cases.first().ok_or("empty plan")?;
     let size = 16;
@@ -121,6 +127,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (device, attention) = match backend.as_str() {
         "cpu" => (Device::Cpu, Attention::Candle),
         "cuda" => (Device::new_cuda(0)?, Attention::Candle),
+        "graph" => (Device::new_cuda(0)?, Attention::FlashInfer),
         "flash" | "scatter" | "rotary" => (Device::new_cuda(0)?, Attention::FlashInfer),
         _ => return Err("invalid backend".into()),
     };
@@ -130,7 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         attention,
         pages,
         size,
-        if backend == "rotary" {
+        if backend == "rotary" || backend == "graph" {
             infer_candle::Kernels::Rotary
         } else if backend == "scatter" {
             infer_candle::Kernels::Scatter
@@ -138,6 +145,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             infer_candle::Kernels::Reference
         },
     )?;
+    let model = if backend == "graph" {
+        model.with_decode_graphs(&[1, 2, 4, 8, 16, 32, 64, 128])?
+    } else {
+        model
+    };
     let mut engine = Engine::with_limits(
         model,
         Limits {
@@ -165,11 +177,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             || c.decode == 0
             || c.chunk != first.chunk
             || c.budget != first.budget
-            || repeats == 0
+            || repeats <= 0
         {
             return Err("invalid plan, fixed budget and chunk required".into());
         }
-        for round in 0..=repeats {
+        for round in -2..=repeats {
             burst(
                 &mut engine,
                 c,

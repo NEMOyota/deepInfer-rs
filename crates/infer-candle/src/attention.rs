@@ -29,6 +29,7 @@ impl Attention {
                         config.num_key_value_heads,
                         dev,
                         kernels,
+                        None,
                     )?))
                 }
                 #[cfg(not(feature = "flashinfer"))]

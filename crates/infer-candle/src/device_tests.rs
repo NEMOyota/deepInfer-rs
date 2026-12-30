@@ -27,7 +27,12 @@ fn part(id: Id, start: usize, n: usize, slots: &[usize], sample: bool) -> BatchI
 }
 
 fn run(b: &mut CandleBackend, p: &BatchPlan) -> Vec<Option<Token>> {
-    assert!(matches!(b.submit(p, 0), SubmitOutcome::Accepted));
+    let status = b.submit(p, 0);
+    assert!(
+        matches!(status, SubmitOutcome::Accepted),
+        "{status:?} {:?}",
+        b.fence_error()
+    );
     let c = b.poll(1).pop().unwrap();
     assert_eq!(c.job, p.job);
     c.result.unwrap().into_iter().map(|x| x.token).collect()
@@ -45,6 +50,9 @@ fn delta(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn compare(kernels: Kernels, kv_limit: f32, logit_limit: f32) {
+    check(kernels, kv_limit, logit_limit, false);
+}
+fn check(kernels: Kernels, kv_limit: f32, logit_limit: f32, graph: bool) {
     let device = Device::new_cuda(0).unwrap();
     let path = std::env::var_os("QWEN_DIR")
         .map(PathBuf::from)
@@ -53,7 +61,12 @@ fn compare(kernels: Kernels, kv_limit: f32, logit_limit: f32) {
         CandleBackend::load_with_kernels(&path, device.clone(), Attention::FlashInfer, 16, 4, k)
             .unwrap()
     };
-    let (mut stock, mut test) = (load(Kernels::Reference), load(kernels));
+    let mut stock = load(Kernels::Reference);
+    let mut test = if graph {
+        load(kernels).with_decode_graphs(&[2]).unwrap()
+    } else {
+        load(kernels)
+    };
     let mut reused = part(4, 0, 3, &[3], true);
     reused.pages[0].generation = 2;
     // Shared read of slot 13, divergent non-contiguous writes, one partial chunk,
@@ -121,6 +134,13 @@ fn compare(kernels: Kernels, kv_limit: f32, logit_limit: f32) {
     };
     assert!(matches!(test.submit(&stale, 0), SubmitOutcome::Rejected(_)));
     assert!(!test.sync_pending);
+    if graph {
+        let stats = test.replay_stats();
+        assert_eq!(
+            (stats.primed, stats.captures, stats.launches, stats.eager),
+            (1, 1, 2, 4)
+        );
+    }
 }
 
 #[test]
@@ -133,4 +153,10 @@ fn scatter_matches_paged_reference() {
 #[ignore = "SM80+, set QWEN_DIR for the public checkpoint"]
 fn rotary_matches_paged_reference() {
     compare(Kernels::Rotary, 0., 0.)
+}
+
+#[test]
+#[ignore = "requires an SM80+ CUDA device"]
+fn replay_refreshes_offsets_and_swapped_rows() {
+    check(Kernels::Rotary, 0., 0., true)
 }

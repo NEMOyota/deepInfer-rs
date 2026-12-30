@@ -3,6 +3,15 @@ mod attention;
 #[cfg(feature = "flashinfer")]
 mod flash;
 mod model;
+#[cfg(feature = "flashinfer")]
+mod replay;
+#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+pub struct ReplayStats {
+    pub primed: u64,
+    pub captures: u64,
+    pub launches: u64,
+    pub eager: u64,
+}
 pub use attention::Attention;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::VarBuilder;
@@ -24,6 +33,9 @@ pub enum Kernels {
 }
 
 pub struct CandleBackend {
+    #[cfg(feature = "flashinfer")]
+    replay: Option<replay::Replay>,
+    stats: ReplayStats,
     model: Model,
     page_size: usize,
     slots: Vec<(u64, usize)>,
@@ -99,6 +111,9 @@ impl CandleBackend {
         )?;
         let model = Model::load(config, vb, pages, page_size, attention, kernels)?;
         Ok(Self {
+            #[cfg(feature = "flashinfer")]
+            replay: None,
+            stats: ReplayStats::default(),
             model,
             page_size,
             slots: vec![(0, 0); pages],
@@ -107,6 +122,39 @@ impl CandleBackend {
             sync_pending: false,
             logits: None,
         })
+    }
+    pub fn replay_stats(&self) -> ReplayStats {
+        self.stats
+    }
+
+    /// Request exact-width decode capture on this backend. No graph is created
+    /// for prefill, mixed work, or a width outside this explicit set.
+    pub fn with_decode_graphs(self, widths: &[usize]) -> Result<Self> {
+        #[cfg(feature = "flashinfer")]
+        {
+            let mut b = self;
+            if b.model.device.is_cuda()
+                && b.model
+                    .device
+                    .as_cuda_device()?
+                    .cuda_stream()
+                    .context()
+                    .is_managing_stream_synchronization()
+            {
+                candle_core::bail!("decode graphs require a dedicated single-stream CUDA context")
+            }
+            if b.pending.is_some() || b.replay.is_some() || b.model.kernel_mode() != Kernels::Rotary
+            {
+                candle_core::bail!("graphs need a fresh rotary backend")
+            }
+            b.replay = Some(replay::Replay::new(widths, b.slots.len())?);
+            Ok(b)
+        }
+        #[cfg(not(feature = "flashinfer"))]
+        {
+            let _ = widths;
+            candle_core::bail!("rebuild with --features flashinfer")
+        }
     }
     pub fn fence_error(&self) -> Option<&str> {
         if self.sync_pending {
@@ -181,8 +229,18 @@ impl CandleBackend {
         }
         Ok(writes)
     }
+    fn forward(&mut self, p: &BatchPlan) -> Result<Option<Tensor>> {
+        #[cfg(feature = "flashinfer")]
+        if let Some(replay) = &mut self.replay
+            && replay.eligible(p)
+        {
+            return replay.execute(&self.model, p, &mut self.stats).map(Some);
+        }
+        self.stats.eager += 1;
+        self.model.forward(p)
+    }
     fn execute(&mut self, p: &BatchPlan) -> Result<Vec<ItemCompletion>> {
-        self.logits = self.model.forward(p)?;
+        self.logits = self.forward(p)?;
         let sampled = match &self.logits {
             Some(rows) => rows.argmax(1)?.to_vec1::<u32>()?,
             None => vec![],

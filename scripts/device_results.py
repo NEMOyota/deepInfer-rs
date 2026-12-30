@@ -44,12 +44,12 @@ def load(path):
         row = json.loads(line)
         key = row["case"]
         num = row["round"]
-        assert num not in cases[key] and row["warmup"] == (num == 0)
+        assert num not in cases[key] and row["warmup"] == (num <= 0)
         metrics(row)
         cases[key][num] = row
     assert cases
     for rounds in cases.values():
-        assert len(rounds)>1 and set(rounds) == set(range(len(rounds)))
+        assert min(rounds) <= 0 < max(rounds) and set(rounds) == set(range(min(rounds),max(rounds)+1))
     return cases
 
 
@@ -73,7 +73,7 @@ def main():
         for name,rounds in data.items():
             diffs=[]; measurements=[]
             for num,r in rounds.items():
-                if not num:
+                if num <= 0:
                     continue
                 diff=compare(baseline[name].get(num,baseline[name][1]),r)
                 diffs.append(diff)
@@ -87,7 +87,7 @@ def main():
             med={k:round(statistics.median(m[k] for m in measurements),3) if v is not None else None
                  for k,v in measurements[0].items()}
             out.append(dict(run=file.parent.name,case=name,windows=len(measurements),**med,
-                            diff_requests=sum(diffs), requests=sum(len(r["tokens"]) for n,r in rounds.items() if n)))
+                            diff_requests=sum(diffs), requests=sum(len(r["tokens"]) for n,r in rounds.items() if n>0)))
     writer=csv.DictWriter(sys.stdout,fieldnames=out[0].keys(),lineterminator="\n")
     writer.writeheader()
     writer.writerows(out)

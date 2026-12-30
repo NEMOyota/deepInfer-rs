@@ -154,6 +154,10 @@ impl Model {
             kernels,
         })
     }
+    #[cfg(feature = "flashinfer")]
+    pub(crate) fn kernel_mode(&self) -> Kernels {
+        self.kernels
+    }
     pub fn forward(&self, plan: &BatchPlan) -> Result<Option<Tensor>> {
         let ids: Vec<_> = plan
             .items
@@ -167,12 +171,40 @@ impl Model {
             .collect();
         let n = ids.len();
         let pos = Tensor::from_vec(positions, n, &self.device)?;
-        let cos = self.cos.index_select(&pos, 0)?;
-        let sin = self.sin.index_select(&pos, 0)?;
-        let cfg = &self.config;
+        let tokens = Tensor::from_vec(ids, n, &self.device)?;
         let attention = self
             .attention
-            .prepare(plan, cfg, &self.device, self.kernels)?;
+            .prepare(plan, &self.config, &self.device, self.kernels)?;
+        let mut offset = 0;
+        let mut ends = Vec::new();
+        for item in &plan.items {
+            offset += item.tokens.len();
+            if item.sample {
+                ends.push((offset - 1) as u32);
+            }
+        }
+        let len = ends.len();
+        let indices = if len == 0 {
+            None
+        } else {
+            Some(Tensor::from_vec(ends, len, &self.device)?)
+        };
+        self.run_prepared(plan, &tokens, &pos, &attention, indices.as_ref())
+    }
+
+    /// Device-only computation shared by eager execution and exact-width capture.
+    pub(crate) fn run_prepared(
+        &self,
+        plan: &BatchPlan,
+        ids: &Tensor,
+        pos: &Tensor,
+        attention: &crate::attention::AttentionPlan<'_>,
+        indices: Option<&Tensor>,
+    ) -> Result<Option<Tensor>> {
+        let n = ids.dim(0)?;
+        let cos = self.cos.index_select(pos, 0)?;
+        let sin = self.sin.index_select(pos, 0)?;
+        let cfg = &self.config;
         let d = cfg.dim();
         let rope = |x: Tensor, heads| -> Result<Tensor> {
             let x = x
@@ -185,7 +217,7 @@ impl Model {
                 .transpose(0, 1)?
                 .contiguous()
         };
-        let mut x = Tensor::from_vec(ids, n, &self.device)?.apply(&self.embed)?;
+        let mut x = ids.apply(&self.embed)?;
         for layer in &self.layers {
             let hidden = x.apply(&layer.input)?;
             let (q, k, v) = (
@@ -193,7 +225,7 @@ impl Model {
                 hidden.apply(&layer.k)?,
                 hidden.apply(&layer.v)?,
             );
-            let q = match &attention {
+            let q = match attention {
                 #[cfg(feature = "flashinfer")]
                 crate::attention::AttentionPlan::Flash(f) if self.kernels == Kernels::Rotary => {
                     f.rotary(&layer.cache, [&q, &k, &v], [&cos, &sin])?
@@ -202,34 +234,22 @@ impl Model {
                     let q = rope(q, cfg.num_attention_heads)?;
                     let k = rope(k, cfg.num_key_value_heads)?;
                     let v = v.reshape((n, cfg.num_key_value_heads, d))?;
-                    layer.cache.append(plan, &attention, &k, &v)?;
+                    layer.cache.append(plan, attention, &k, &v)?;
                     q
                 }
             };
             let context = layer
                 .cache
-                .attend(&attention, &q)?
+                .attend(attention, &q)?
                 .reshape((n, cfg.hidden_size))?;
             x = (x + context.apply(&layer.o)?)?;
             let hidden = x.apply(&layer.post)?;
             let gate = candle_nn::ops::silu(&hidden.apply(&layer.gate)?)?;
             x = (x + (gate * hidden.apply(&layer.up)?)?.apply(&layer.down)?)?;
         }
-        let mut offset = 0;
-        let mut ends = Vec::new();
-        for item in &plan.items {
-            offset += item.tokens.len();
-            if item.sample {
-                ends.push((offset - 1) as u32)
-            }
-        }
-        if ends.is_empty() {
-            return Ok(None);
-        }
-        let n = ends.len();
-        let idx = Tensor::from_vec(ends, n, &self.device)?;
+        let Some(idx) = indices else { return Ok(None) };
         Ok(Some(
-            x.index_select(&idx, 0)?
+            x.index_select(idx, 0)?
                 .apply(&self.norm)?
                 .apply(&self.head)?
                 .to_dtype(DType::F32)?,
