@@ -216,7 +216,11 @@ fn schedule(
     let mut selected = vec![];
     let mut tick = 0;
     let mut engine = Engine::with_limits(teacher, limits);
-    for window in raw {
+    let traced = raw.first().is_some_and(|w| w.dispatch.is_some());
+    for (sequence, window) in raw.iter().enumerate() {
+        if traced != window.dispatch.is_some() {
+            return Err("cannot mix scheduler and independent trace allocators".into());
+        }
         let c = config
             .iter()
             .find(|c| c.name == window.case)
@@ -239,7 +243,7 @@ fn schedule(
             return Err("plan does not match baseline".into());
         }
         let mut steps = if let Some(rows) = &window.dispatch {
-            dispatch::restore(c, window, rows)?
+            dispatch::restore(sequence as u64 + 1, c, window, rows)?
         } else {
             engine.backend().tokens.replace(window.tokens.clone());
             engine.clear_prefix();

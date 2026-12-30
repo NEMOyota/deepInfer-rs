@@ -6,6 +6,7 @@ use infer_core::{BatchItem, PageHandle, Phase};
 use std::collections::BTreeSet;
 
 pub fn restore(
+    generation: u64,
     c: &Case,
     w: &Window,
     dispatch: &[Vec<(usize, usize)>],
@@ -57,7 +58,7 @@ pub fn restore(
                 }
                 table.push(PageHandle {
                     slot: next,
-                    generation: 1,
+                    generation,
                 });
                 next += 1;
             }
@@ -107,7 +108,12 @@ mod tests {
         }))
         .unwrap();
         let rows = [vec![(1, 2), (0, 1)], vec![(0, 1), (1, 1)], vec![(1, 1)]];
-        let jobs = restore(&c, &w, &rows).unwrap();
+        let jobs = restore(1, &c, &w, &rows).unwrap();
+        let next = restore(2, &c, &w, &rows).unwrap();
+        let a = jobs[0].items[0].pages[0];
+        let b = next[0].items[0].pages[0];
+        assert_eq!(a.slot, b.slot);
+        assert!(b.generation > a.generation);
         assert!(!jobs[0].items[0].sample);
         assert_eq!(jobs[1].items[0].tokens, [107]);
         assert_eq!(jobs[1].items[1].tokens, c.prompt(1)[2..]);
@@ -119,10 +125,10 @@ mod tests {
         for bad in [vec![(1, 1), (1, 1)], vec![(1, 3)], vec![(0, 2)], vec![]] {
             let mut changed = rows.clone();
             changed[1] = bad;
-            assert!(restore(&c, &w, &changed).is_err());
+            assert!(restore(1, &c, &w, &changed).is_err());
         }
         let mut changed = rows;
         changed[2] = vec![(2, 1)];
-        assert!(restore(&c, &w, &changed).is_err());
+        assert!(restore(1, &c, &w, &changed).is_err());
     }
 }
