@@ -19,3 +19,8 @@ serde_json = "1"
 [dev-dependencies]
 infer-testkit = { path = "../infer-testkit" }
 tower = { version = "0.5", features = ["util"] }
+
+[[bin]]
+name = "infer-serve"
+path = "src/main.rs"
+required-features = ["parallel"]

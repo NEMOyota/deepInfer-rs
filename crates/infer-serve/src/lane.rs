@@ -119,6 +119,16 @@ pub struct Generation {
     owner: thread::Thread,
 }
 impl Generation {
+    pub(crate) fn poll_chunk(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Chunk>> {
+        let item = self.rx.poll_recv(cx);
+        if item.is_ready() {
+            self.owner.unpark();
+        }
+        item
+    }
     pub async fn recv(&mut self) -> Option<Chunk> {
         let c = self.rx.recv().await;
         self.owner.unpark();

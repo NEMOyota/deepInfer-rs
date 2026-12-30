@@ -157,6 +157,7 @@ pub struct GroupBackend {
     active: Option<InFlight>,
     eos: Option<u32>,
     vocab: usize,
+    context: usize,
     timeout: Duration,
     diagnostics: bool,
     logits: Option<Tensor>,
@@ -252,6 +253,7 @@ impl GroupBackend {
             active: None,
             eos: model.eos_token_id,
             vocab: model.vocab_size,
+            context: model.max_position_embeddings,
             timeout: cfg.timeout,
             diagnostics: cfg.collect_logits,
             logits: None,
@@ -279,6 +281,12 @@ impl GroupBackend {
         Ok(())
     }
 
+    pub fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+    pub fn context_limit(&self) -> usize {
+        self.context
+    }
     pub fn eos(&self) -> Option<u32> {
         self.eos
     }
