@@ -31,6 +31,7 @@ unsafe extern "C" {
         experts: i32,
         base: i32,
         grouped: i32,
+        fixed_order: i32,
         scale: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -289,6 +290,7 @@ impl Frame<'_, '_> {
                     part.experts().len() as _,
                     part.experts().start as _,
                     self.grouped as _,
+                    0,
                     scale,
                     st.cu_stream().cast(),
                 )

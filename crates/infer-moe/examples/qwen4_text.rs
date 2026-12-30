@@ -3,7 +3,10 @@
 use candle_core::{Error, Result};
 use infer_moe::{
     checkpoint::Checkpoint,
-    cuda::{Rank, qwen::Session},
+    cuda::{
+        Rank,
+        qwen::{ReductionOrder, Session},
+    },
     qwen4::{MAX_CHUNK, MAX_CONTEXT},
 };
 use serde_json::json;
@@ -29,14 +32,16 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 9 {
         candle_core::bail!(
-            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph bench|logits REPEATS STEPS CHUNK GGUF..."
+            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph|fixed|fixed-graph bench|logits REPEATS STEPS CHUNK GGUF..."
         )
     }
     let dir = Path::new(&args[1]);
     let count = parse(&args[2])?;
-    let graph = match args[3].as_str() {
-        "eager" => false,
-        "graph" => true,
+    let (graph, order) = match args[3].as_str() {
+        "eager" => (false, ReductionOrder::Adaptive),
+        "graph" => (true, ReductionOrder::Adaptive),
+        "fixed" => (false, ReductionOrder::Fixed),
+        "fixed-graph" => (true, ReductionOrder::Fixed),
         _ => candle_core::bail!("bad execution mode"),
     };
     let dump = match args[4].as_str() {
@@ -78,7 +83,7 @@ fn main() -> Result<()> {
     let ranks = (0..count)
         .map(|i| Rank::new(i, part.clone(), None))
         .collect::<Result<Vec<_>>>()?;
-    let mut model = Session::load(&db, &ranks, chunk)?;
+    let mut model = Session::load_with_order(&db, &ranks, chunk, order)?;
     let init = ms(start);
     let t = Instant::now();
     if graph {
@@ -88,7 +93,7 @@ fn main() -> Result<()> {
         log,
         "{}",
         json!({"gpus":count,"init_ms":init,"capture_ms":ms(t),"eos":model.eos(),
-        "teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
+        "order":format!("{order:?}"),"teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
     )?;
     for r in 0..repeats {
         model.reset()?;

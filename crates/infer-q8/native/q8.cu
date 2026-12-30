@@ -93,7 +93,9 @@ __device__ __forceinline__ void mma(float4& sum, uint2 a, uint2 b, u32 x, u32 y)
       : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(x), "r"(y));
 }
 
-template <int Tiles, int Warps = 8, typename Out = half>
+// Both layouts assign the same K fragments to each warp regardless of
+// the number of rows. The FP16 case handles unquantized router weights.
+template <int Tiles, int Warps = 8, typename Out = half, bool Dense = false>
 __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ scale,
                          const uint4* __restrict__ x, Out* __restrict__ y, int tokens, int width,
                          int kt) {
@@ -104,16 +106,29 @@ __global__ void small_mm(const uint4* __restrict__ w, const half2* __restrict__ 
   float4 sum[Tiles] = {};
   for (int k = warp; k < kt; k += Warps) {
     const int t = blockIdx.x * kt + k;
-    const uint4 v = w[t * 32 + lane];
-    const half2 d = scale[t * 8 + g];
+    uint2 a0, a1, a2, a3;
+    if constexpr (Dense) {
+      const auto* row = w + (k * 4) + (lane & 3);
+      uint4 p = row[min(n + g, width - 1) * kt * 4];
+      uint4 q = row[min(n + 8 + g, width - 1) * kt * 4];
+      a0 = make_uint2(p.x, p.y);
+      a1 = make_uint2(q.x, q.y);
+      a2 = make_uint2(p.z, p.w);
+      a3 = make_uint2(q.z, q.w);
+    } else {
+      const uint4 v = w[t * 32 + lane];
+      const half2 d = scale[t * 8 + g];
+      a0 = expand4(v.x, d.x);
+      a1 = expand4(v.y, d.y);
+      a2 = expand4(v.z, d.x);
+      a3 = expand4(v.w, d.y);
+    }
     uint4 b[Tiles];
 #pragma unroll
     for (int j = 0; j < Tiles; ++j) {
       const int src_row = min(m + g + 8 * j, tokens - 1);
       b[j] = x[(src_row * kt + k) * 4 + (lane & 3)];
     }
-    const uint2 a0 = expand4(v.x, d.x), a1 = expand4(v.y, d.y);
-    const uint2 a2 = expand4(v.z, d.x), a3 = expand4(v.w, d.y);
 #pragma unroll
     for (int j = 0; j < Tiles; ++j) {
       mma(sum[j], a0, a1, b[j].x, b[j].y);
@@ -154,12 +169,12 @@ __device__ __forceinline__ void copy16(uint4* smem, const uint4* source) {
 // the final valid row for every unused lane instead creates an expensive
 // duplicate load in a partial CTA. Keep a valid address for all lanes.
 __device__ __forceinline__ void copy_row(uint4* smem, const uint4* src, bool valid) {
-  asm volatile("{ .reg .pred pad; setp.eq.b32 pad, %2, 0; "
-               "cp.async.cg.shared.global [%0], [%1], 16, pad; }"
-               :
-               : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))), "l"(src),
-                 "r"(int(valid))
-               : "memory");
+  asm volatile(
+      "{ .reg .pred pad; setp.eq.b32 pad, %2, 0; "
+      "cp.async.cg.shared.global [%0], [%1], 16, pad; }"
+      :
+      : "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem))), "l"(src), "r"(int(valid))
+      : "memory");
 }
 
 template <int Tiles, int Cols, int Parts, int Stages>
@@ -344,5 +359,32 @@ extern "C" const char* infer_q8_project(uint64_t weights, uint64_t x, uint64_t d
   else
     small_mm<4, 2>
         <<<dim3(tiles, (m + 31) / 32), 64, 0, stream>>>(w, scales, act, out, m, n, k / 32);
+  return status();
+}
+
+// Keep the reduction order of small_mm for every prompt tile. The ordinary
+// prefill kernels split K across one or four warps depending on the shape.
+extern "C" const char* infer_q8_ordered(uint64_t weights, uint64_t x, uint64_t dst, int m, int n,
+                                        int k, cudaStream_t stream) {
+  if (m <= 32) return infer_q8_linear(weights, x, dst, m, n, k, stream);
+  auto* w = reinterpret_cast<const uint4*>(weights);
+  auto* scales = reinterpret_cast<const half2*>(weights + size_t(n) * k);
+  small_mm<4><<<dim3(n / 16, (m + 31) / 32), 256, 0, stream>>>(
+      w, scales, reinterpret_cast<const uint4*>(x), reinterpret_cast<half*>(dst), m, n, k / 32);
+  return status();
+}
+
+extern "C" const char* infer_f16_ordered(uint64_t weights, uint64_t x, uint64_t dst, int m, int n,
+                                         int k, cudaStream_t stream) {
+  auto* w = reinterpret_cast<const uint4*>(weights);
+  auto* src = reinterpret_cast<const uint4*>(x);
+  auto* out = reinterpret_cast<float*>(dst);
+  // No padding required for the 257th row of the Qwen4 router.
+  if (m <= 8)
+    small_mm<1, 8, float, true>
+        <<<(n + 15) / 16, 256, 0, stream>>>(w, nullptr, src, out, m, n, k / 32);
+  else
+    small_mm<4, 8, float, true><<<dim3((n + 15) / 16, (m + 31) / 32), 256, 0, stream>>>(
+        w, nullptr, src, out, m, n, k / 32);
   return status();
 }

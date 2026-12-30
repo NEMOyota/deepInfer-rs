@@ -16,11 +16,12 @@ macro_rules! scratch {
             pub hidden:Buffer<f32>,
             pub logits:Buffer<f32>,
             dense:Dense,
+            order:ReductionOrder,
             stream:Stream,
             $( $field: Buffer<$ty>, )*
         }
         impl Scratch {
-            pub(super) fn new(r:&Rank,rows:usize,vocab:usize)->Result<Self>{
+            pub(super) fn new(r:&Rank,rows:usize,vocab:usize,order:ReductionOrder)->Result<Self>{
                 Ok(Self {
                     #[cfg(feature="snapshots")]
                     snapshot:None,
@@ -28,7 +29,7 @@ macro_rules! scratch {
                     bytes:Buffer::zeros(r,rows*INPUT_BYTES)?,
                     hidden:Buffer::zeros(r,rows*8192)?,
                     logits:Buffer::zeros(r,vocab)?,
-                    dense:Dense::new(r)?,
+                    dense:Dense::new(r,order)?,order,
                     stream:r.stream.cu_stream().cast(),
                     $( $field:Buffer::zeros(r,rows*($width))?, )*
                 })
@@ -78,7 +79,7 @@ impl Mix {
                 m as _,
                 s,
             ))?;
-            self.down.product(&b.xn, &b.proj, m, s)?;
+            self.down.product(&b.xn, &b.proj, m, b.order, s)?;
             check(infer_four_split(
                 b.proj.ptr(),
                 b.low.ptr(),
@@ -87,7 +88,7 @@ impl Mix {
                 m as _,
                 s,
             ))?;
-            self.up.product(&b.low, &b.up, m, s)?;
+            self.up.product(&b.low, &b.up, m, b.order, s)?;
             check(infer_four_mix(
                 b.xn.ptr(),
                 b.up.ptr(),
@@ -233,8 +234,8 @@ impl Attention {
         let s = b.stream;
         match self {
             Self::Delta(d) => {
-                d.qkvz.product(&b.mix, &b.qkv, m, s)?;
-                d.ba.product(&b.mix, &b.ba, m, s)?;
+                d.qkvz.product(&b.mix, &b.qkv, m, b.order, s)?;
+                d.ba.product(&b.mix, &b.ba, m, b.order, s)?;
                 // SAFETY: validated 16 Q/K and 32 V heads of 128 channels,
                 // three past convolution rows and one FP32 state per V head.
                 check(unsafe {
@@ -257,7 +258,7 @@ impl Attention {
                 })
             }
             Self::Causal(a) => {
-                a.qkv.product(&b.mix, &b.qkv, m, s)?;
+                a.qkv.product(&b.mix, &b.qkv, m, b.order, s)?;
                 // SAFETY: the session checks pos + m <= 2048 before staging
                 // the position. The current prefix fits both KV arrays.
                 check(unsafe {
@@ -370,7 +371,8 @@ impl<'r> Layer<'r> {
         self.input.prepare(b, m)?;
         snapshot!(self,b,m,"input.f32"=>hidden:8192,"amix.f16"=>mix:2048);
         self.attention.forward(b, m)?;
-        self.projection.product(&b.attended, &b.output, m, s)?;
+        self.projection
+            .product(&b.attended, &b.output, m, b.order, s)?;
         // SAFETY: no routed branch for attention. Coefficients were
         // produced by the preceding HC projection on this stream.
         check(unsafe {
@@ -422,12 +424,13 @@ impl<'r> Layer<'r> {
                 256,
                 0,
                 i32::from(m > 1),
+                i32::from(b.order == ReductionOrder::Fixed),
                 0.,
                 s,
             ))?;
-            self.pair.product(&b.mix, &b.pair, m, s)?;
+            self.pair.product(&b.mix, &b.pair, m, b.order, s)?;
             check(infer_four_shared(b.pair.ptr(), b.shared.ptr(), m as _, s))?;
-            self.down.product(&b.shared, &b.output, m, s)?;
+            self.down.product(&b.shared, &b.output, m, b.order, s)?;
             check(infer_four_combine(
                 b.hidden.ptr(),
                 b.coeff.ptr(),

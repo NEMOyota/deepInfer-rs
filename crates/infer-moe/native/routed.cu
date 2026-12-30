@@ -215,7 +215,7 @@ extern "C" int infer_six_pack(const u8* src, u32* dst, int experts, int n, int k
 extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, const half* x,
                              const int* ids, const float* prob, int* work, half* mid, half* outputs,
                              void* y, int m, int h, int d, int top, int experts, int base,
-                             int grouped, float scale, cudaStream_t stream) {
+                             int grouped, int fixed_order, float scale, cudaStream_t stream) {
   const int total = m * top, weights = experts * h * d;
   Task* tasks = reinterpret_cast<Task*>(work + 1);
   static_assert(sizeof(Task) == 9 * sizeof(int));
@@ -236,7 +236,7 @@ extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, co
   grouped6<8, true><<<dim3(d / 16, cap), 256, 0, stream>>>(a, b, input, mid, h / 16, d, top,
                                                            experts, base, count, tasks, ids);
   auto tmp = reinterpret_cast<const uint2*>(mid);
-  if (total <= 8 && d >= 512) {
+  if ((fixed_order || total <= 8) && d >= 512) {
     grouped6<8, false><<<dim3(h / 16, cap), 256, 0, stream>>>(c, c, tmp, outputs, d / 16, h, 1,
                                                               experts, base, count, tasks, ids);
   } else {

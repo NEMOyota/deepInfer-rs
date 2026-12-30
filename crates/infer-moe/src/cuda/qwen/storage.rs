@@ -78,16 +78,21 @@ impl Matrix {
         x: &Buffer<f16>,
         y: &Buffer<f16>,
         m: usize,
+        order: ReductionOrder,
         s: Stream,
     ) -> Result<()> {
         let n = self.n.next_multiple_of(16);
         if x.len() < m * self.k || y.len() < m * n {
             candle_core::bail!("short Q8 buffer")
         }
-        // SAFETY: pack inserts zeros in the last tile. Inputs and outputs
+        let launch = match order {
+            ReductionOrder::Adaptive => infer_q8::infer_q8_linear,
+            ReductionOrder::Fixed => infer_q8::infer_q8_ordered,
+        };
+        // SAFETY: pack duplicates the last row to complete a tile. Inputs and outputs
         // have the checked row stride and live in the stage workspace.
         qstatus(unsafe {
-            infer_q8::infer_q8_linear(
+            launch(
                 self.data.ptr(),
                 x.ptr(),
                 y.ptr(),
@@ -237,12 +242,18 @@ fn blas(code: i32) -> Result<()> {
     }
     Ok(())
 }
-pub(super) struct Dense {
-    handle: Handle,
-    _workspace: Buffer<u8>,
+pub(super) enum Dense {
+    Fixed(Stream),
+    Blas {
+        handle: Handle,
+        workspace: Buffer<u8>,
+    },
 }
 impl Dense {
-    pub(super) fn new(r: &Rank) -> Result<Self> {
+    pub(super) fn new(r: &Rank, order: ReductionOrder) -> Result<Self> {
+        if order == ReductionOrder::Fixed {
+            return Ok(Self::Fixed(r.stream.cu_stream().cast()));
+        }
         let scratch = Buffer::zeros(r, 8 * 1024 * 1024)?;
         let mut handle = ptr::null_mut();
         // SAFETY: cuBLAS owns a handle bound to this GPU. Workspace lives
@@ -255,9 +266,9 @@ impl Dense {
                 r.stream.cu_stream().cast(),
             )
         })?;
-        Ok(Self {
+        Ok(Self::Blas {
             handle,
-            _workspace: scratch,
+            workspace: scratch,
         })
     }
     pub(super) fn project(
@@ -272,23 +283,129 @@ impl Dense {
             candle_core::bail!("bad dense projection")
         }
         // SAFETY: row-major [m,H] and [n,H] inputs, [m,n] output.
-        blas(unsafe {
-            infer_four_mm(
-                self.handle,
-                w.ptr(),
-                x.ptr(),
-                y.ptr(),
-                m as _,
-                n as _,
-                HIDDEN as _,
-            )
-        })
+        match self {
+            Self::Fixed(s) => qstatus(unsafe {
+                infer_q8::infer_f16_ordered(
+                    w.ptr(),
+                    x.ptr(),
+                    y.ptr(),
+                    m as _,
+                    n as _,
+                    HIDDEN as _,
+                    *s,
+                )
+            }),
+            Self::Blas { handle, .. } => blas(unsafe {
+                infer_four_mm(
+                    *handle,
+                    w.ptr(),
+                    x.ptr(),
+                    y.ptr(),
+                    m as _,
+                    n as _,
+                    HIDDEN as _,
+                )
+            }),
+        }
     }
 }
 impl Drop for Dense {
     fn drop(&mut self) {
-        let _ = self._workspace.mem.stream().context().bind_to_thread();
-        // SAFETY: handle was created once in new and the stage is drained.
-        unsafe { infer_four_destroy(self.handle) };
+        if let Self::Blas { workspace, handle } = self {
+            let _ = workspace.mem.stream().context().bind_to_thread();
+            // SAFETY: handle was created once in new and the stage is drained.
+            unsafe { infer_four_destroy(*handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExpertShape;
+
+    #[test]
+    #[ignore = "requires an SM80+ GPU"]
+    fn fixed_products_keep_the_same_k_order_at_prompt_edges() -> Result<()> {
+        let shape = ExpertShape {
+            experts: 1,
+            top: 1,
+            hidden: 256,
+            intermediate: 256,
+        };
+        let rank = Rank::new(0, shape.partition(1, 1, 0)?, None)?;
+        let stream = rank.stream.cu_stream().cast();
+        const M: usize = 97;
+        const N: usize = 257;
+        const STRIDE: usize = N.next_multiple_of(16);
+        let mut raw = Vec::new();
+        let mut dense = Vec::new();
+        for i in 0..N * HIDDEN / 32 {
+            let d = f16::from_f32(((i * 37 % 41) + 1) as f32 / 8192.);
+            raw.extend(d.to_le_bytes());
+            for j in 0..32 {
+                let k = ((i * 193 + j * 31 + i * j) % 251) as i8;
+                raw.push(k as u8);
+                dense.push(f16::from_f32(d.to_f32() * k as f32));
+            }
+        }
+        let tmp = Buffer::new(&rank, &raw)?;
+        let w = Buffer::new(&rank, &dense)?;
+        let data = Buffer::zeros(&rank, STRIDE * HIDDEN / 32 * 34)?;
+        // SAFETY: packed output includes the padded tail for this 257-row input.
+        qstatus(unsafe {
+            infer_q8::infer_q8_pack(tmp.ptr(), data.ptr(), N as _, HIDDEN as _, stream)
+        })?;
+        let mat = Matrix {
+            data,
+            n: N,
+            k: HIDDEN,
+        };
+        let d = Dense::new(&rank, ReductionOrder::Fixed)?;
+        let src: Vec<_> = (0..M * HIDDEN)
+            .map(|i| f16::from_f32(((i * 17 % 139) as f32 - 64.) / 128.))
+            .collect();
+        let mut x = Buffer::new(&rank, &src)?;
+        let f = Buffer::zeros(&rank, M * N)?;
+        let q = Buffer::zeros(&rank, M * STRIDE)?;
+        let mut sequence = Vec::new();
+        for width in [M, 33, 31, 17, 9, 7, 1] {
+            for (part, ch) in src.chunks(width * HIDDEN).enumerate() {
+                let rows = ch.len() / HIDDEN;
+                x.upload(&rank, ch)?;
+                d.project(&w, &x, &f, rows)?;
+                mat.product(&x, &q, rows, ReductionOrder::Fixed, stream)?;
+                let got = f.read(&rank, rows * N)?;
+                let packed = q.read(&rank, rows * STRIDE)?;
+                for (i, (a, b)) in got
+                    .as_chunks::<N>()
+                    .0
+                    .iter()
+                    .zip(packed.as_chunks::<STRIDE>().0)
+                    .enumerate()
+                {
+                    let row = part * width + i;
+                    assert!(b[N..].iter().all(|v| v.to_bits() == b[N - 1].to_bits()));
+                    for (u, &v) in a.iter().zip(b) {
+                        assert_eq!(f16::from_f32(*u).to_bits(), v.to_bits());
+                    }
+                    for col in [0, 128, 256] {
+                        let reference = src[row * HIDDEN..][..HIDDEN]
+                            .iter()
+                            .zip(&dense[col * HIDDEN..])
+                            .map(|(x, y)| x.to_f32() * y.to_f32())
+                            .sum::<f32>();
+                        assert!((a[col] - reference).abs() < 0.0002);
+                    }
+                }
+                if width == M {
+                    sequence = got;
+                } else {
+                    let lo = part * width * N;
+                    assert_eq!(&sequence[lo..lo + rows * N], got.as_slice());
+                }
+            }
+        }
+        Ok(())
     }
 }

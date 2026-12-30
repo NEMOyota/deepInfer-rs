@@ -65,4 +65,37 @@ unsafe extern "C" {
         k: i32,
         stream: *mut c_void,
     ) -> *const c_char;
+    /// Like [infer_q8_linear], keeping the same split-K order for every m.
+    ///
+    /// # Safety
+    /// All dimensions are positive and offsets fit signed 32-bit indices.
+    /// k is a multiple of 32. See [infer_q8_linear] for the packed layout. n is a multiple of 16.
+    /// Provide disjoint, 16-byte aligned CUDA storage on the stream's device.
+    /// Inputs, outputs and stream must stay valid until the product completes.
+    pub fn infer_q8_ordered(
+        w: u64,
+        x: u64,
+        dst: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> *const c_char;
+    /// Multiply row-major m by k half inputs and n by k half weights,
+    /// writing row-major m by n FP32 scores. n need not be padded.
+    ///
+    /// # Safety
+    /// All dimensions are positive and offsets fit signed 32-bit indices.
+    /// k is a multiple of 32.
+    /// Provide disjoint, 16-byte aligned CUDA storage on the stream's device.
+    /// Inputs, outputs and stream must stay valid until the product completes.
+    pub fn infer_f16_ordered(
+        w: u64,
+        x: u64,
+        dst: u64,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> *const c_char;
 }

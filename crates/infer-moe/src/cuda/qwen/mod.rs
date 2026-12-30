@@ -10,6 +10,18 @@ mod ffi;
 mod layer;
 mod storage;
 
+/// Which reduction order the model uses for a sequence. Choose before
+/// creating the CUDA Graph. Switching order mid-sequence invalidates state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ReductionOrder {
+    /// Allow shape-dependent tiling for prompt throughput.
+    #[default]
+    Adaptive,
+    /// Assign K fragments to the same warps in prefill and decode.
+    /// Intended for testing chunk equivalence on a single hardware target.
+    Fixed,
+}
+
 struct Stage<'r> {
     graph: Option<CudaGraph>,
     rank: &'r Rank,
@@ -25,6 +37,7 @@ impl<'r> Stage<'r> {
         range: Range<usize>,
         max_chunk: usize,
         vocab: usize,
+        order: ReductionOrder,
     ) -> Result<Self> {
         let mut staging = staging::Staging::new(r)?;
         let mut l = Loader {
@@ -40,7 +53,7 @@ impl<'r> Stage<'r> {
             .map(|i| Layer::load(r, db, i, l.staging))
             .collect::<Result<Vec<_>>>()?;
         let head = end.then(|| Head::load(&mut l, vocab)).transpose()?;
-        let scratch = Scratch::new(r, max_chunk, vocab)?;
+        let scratch = Scratch::new(r, max_chunk, vocab, order)?;
         r.synchronize()?;
         Ok(Self {
             graph: None,
@@ -113,6 +126,14 @@ impl<'r> Session<'r> {
     /// includes a contiguous interval of layers and transfers four streams
     /// once at the stage boundary. No per-layer all-reduce is required.
     pub fn load(db: &Checkpoint, ranks: &'r [Rank], max_chunk: usize) -> Result<Self> {
+        Self::load_with_order(db, ranks, max_chunk, ReductionOrder::Adaptive)
+    }
+    pub fn load_with_order(
+        db: &Checkpoint,
+        ranks: &'r [Rank],
+        max_chunk: usize,
+        order: ReductionOrder,
+    ) -> Result<Self> {
         let layout = TextLayout::open(db)?;
         if ranks.is_empty() || ranks.len() > LAYERS / 2 || !(1..=MAX_CHUNK).contains(&max_chunk) {
             candle_core::bail!("invalid layer partition or chunk limit")
@@ -125,7 +146,14 @@ impl<'r> Session<'r> {
             }
             let range = i * LAYERS / ranks.len()..(i + 1) * LAYERS / ranks.len();
             r.stream.context().bind_to_thread().map_err(Error::wrap)?;
-            stages.push(Stage::load(r, db, range, max_chunk, layout.vocabulary())?);
+            stages.push(Stage::load(
+                r,
+                db,
+                range,
+                max_chunk,
+                layout.vocabulary(),
+                order,
+            )?);
         }
         Ok(Self {
             layout,
