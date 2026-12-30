@@ -9,7 +9,7 @@ pub fn load(
     size: usize,
     _collect_logits: bool,
 ) -> Result<Runtime, Box<dyn Error>> {
-    let (width, mode) = match backend.split_once('-') {
+    let (width, mode) = match backend.split_once('-').filter(|(x, _)| x.starts_with("tp")) {
         Some((tp, mode)) => (
             Some(
                 tp.strip_prefix("tp")
@@ -19,6 +19,10 @@ pub fn load(
             mode,
         ),
         None => (None, backend),
+    };
+    let (projection, mode) = match mode.strip_suffix("-f32") {
+        Some(mode) => (infer_candle::Projection::Float, mode),
+        None => (infer_candle::Projection::Model, mode),
     };
     let (kernels, graphs) = match mode {
         "cpu" | "cuda" | "flash" => (Kernels::Reference, vec![]),
@@ -55,6 +59,7 @@ pub fn load(
                 pages,
                 page_size: size,
                 kernels,
+                projection,
                 graphs,
                 collect_logits: _collect_logits,
                 timeout: std::time::Duration::from_secs(45),
@@ -70,7 +75,8 @@ pub fn load(
         Device::new_cuda(0)?
     };
     let mut model =
-        CandleBackend::load_with_kernels(Path::new(dir), device, attention, pages, size, kernels)?;
+        CandleBackend::load_with_kernels(Path::new(dir), device, attention, pages, size, kernels)?
+            .with_projection(projection)?;
     if !graphs.is_empty() {
         model = model.with_decode_graphs(&graphs)?;
     }

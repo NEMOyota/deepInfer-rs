@@ -49,7 +49,8 @@ fn run(socket: &mut UnixStream) -> Result<(), Box<dyn Error>> {
         init.page_size,
         init.kernels,
         Parallel { comm },
-    )?;
+    )?
+    .with_projection(init.projection)?;
     if !init.graphs.is_empty() {
         backend = backend.with_decode_graphs(&init.graphs)?;
     }

@@ -34,6 +34,7 @@ pub struct GroupConfig {
     pub pages: usize,
     pub page_size: usize,
     pub kernels: Kernels,
+    pub projection: crate::Projection,
     pub graphs: Vec<usize>,
     /// Opt in to expensive full-vocabulary transfers for numerical validation.
     pub collect_logits: bool,
@@ -226,6 +227,7 @@ impl GroupBackend {
                     pages: cfg.pages,
                     page_size: cfg.page_size,
                     kernels: cfg.kernels,
+                    projection: cfg.projection,
                     graphs: cfg.graphs.clone(),
                     collect_logits: rank == 0 && cfg.collect_logits,
                 },

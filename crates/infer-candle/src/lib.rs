@@ -37,6 +37,15 @@ pub enum Kernels {
     Rotary,
 }
 
+/// Precision of the vocabulary projection, independent of graph selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Projection {
+    #[default]
+    Model,
+    /// CUDA GemmEx emits FP32 logits directly from FP16 operands.
+    Float,
+}
+
 pub struct CandleBackend {
     #[cfg(feature = "flashinfer")]
     replay: Option<replay::Replay>,
@@ -147,6 +156,26 @@ impl CandleBackend {
             sync_pending: false,
             logits: None,
         })
+    }
+    /// Set before capture so eager execution and all replay frames agree.
+    pub fn with_projection(self, policy: Projection) -> Result<Self> {
+        if self.pending.is_some() || self.slots.iter().any(|s| s.0 != 0) {
+            candle_core::bail!("set the projection before inference")
+        }
+        #[cfg(feature = "flashinfer")]
+        {
+            if self.replay.is_some() {
+                candle_core::bail!("set the projection before graph setup")
+            }
+        }
+        if policy == Projection::Float
+            && (!cfg!(feature = "flashinfer") || self.attention != Attention::FlashInfer)
+        {
+            candle_core::bail!("float projection requires the FlashInfer CUDA backend")
+        }
+        let mut backend = self;
+        backend.model.projection = policy;
+        Ok(backend)
     }
     pub fn replay_stats(&self) -> ReplayStats {
         self.stats

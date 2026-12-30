@@ -88,6 +88,7 @@ pub struct Model {
     embed: Embedding,
     norm: RmsNorm,
     head: Linear,
+    pub(crate) projection: crate::Projection,
     layers: Vec<Layer>,
     cos: Tensor,
     sin: Tensor,
@@ -176,6 +177,7 @@ impl Model {
             embed,
             norm,
             head,
+            projection: crate::Projection::Model,
             layers,
             cos,
             sin,
@@ -300,12 +302,12 @@ impl Model {
             x = (x + self.parallel.reduce(intermediate.apply(&layer.down)?)?)?;
         }
         let Some(idx) = indices else { return Ok(None) };
-        Ok(Some(
-            x.index_select(idx, 0)?
-                .apply(&self.norm)?
-                .apply(&self.head)?
-                .to_dtype(DType::F32)?,
-        ))
+        let output = x.index_select(idx, 0)?.apply(&self.norm)?;
+        #[cfg(feature = "flashinfer")]
+        if self.projection == crate::Projection::Float {
+            return crate::flash::project(&output, self.head.weight()).map(Some);
+        }
+        output.apply(&self.head)?.to_dtype(DType::F32).map(Some)
     }
 }
 

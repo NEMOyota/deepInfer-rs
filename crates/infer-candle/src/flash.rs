@@ -22,6 +22,8 @@ macro_rules! pointer {
     };
 }
 
+mod project;
+pub(crate) use project::project;
 mod rotary;
 mod swiglu;
 pub(crate) use swiglu::swiglu;

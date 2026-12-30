@@ -182,7 +182,9 @@ fn window(
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
     let [_, weights, tp, dp, plan, repeats, policies] = args.as_slice() else {
-        return Err("usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix".into());
+        return Err(
+            "usage: device_replicas WEIGHTS TP DP PLAN REPEATS rr,count,work,prefix".into(),
+        );
     };
     let tp: usize = tp.parse()?;
     let dp: usize = dp.parse()?;
@@ -217,6 +219,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             pages,
             page_size: size,
             kernels: Kernels::Rotary,
+            projection: Default::default(),
             graphs: vec![1, 2, 4, 8, 16, 32, 64, 128],
             collect_logits: false,
             timeout: Duration::from_secs(45),

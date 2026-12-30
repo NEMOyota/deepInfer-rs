@@ -20,6 +20,7 @@ pub(super) struct Init {
     pub pages: usize,
     pub page_size: usize,
     pub kernels: Kernels,
+    pub projection: crate::Projection,
     pub graphs: Vec<usize>,
     pub collect_logits: bool,
 }
