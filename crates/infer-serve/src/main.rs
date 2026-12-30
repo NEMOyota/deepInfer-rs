@@ -47,6 +47,9 @@ struct Settings {
     #[serde(default)]
     prefix_min_saved: usize,
     deadline_s: Option<u32>,
+    #[serde(default)]
+    prime_graphs: bool,
+    notify: Option<bool>,
 }
 
 impl Settings {
@@ -152,6 +155,7 @@ impl Settings {
             .unwrap_or_else(|| self.checkpoint.join("tokenizer.json"));
         let mut tokenizer = Tokenizer::from_file(path)?;
         tokenizer.with_truncation(None)?.with_padding(None);
+        let widths = group.graphs.clone();
         let groups = GroupBackend::load_replicas(group, self.tp).map_err(|e| e.to_string())?;
         let lead = &groups[0];
         let eos = lead.eos();
@@ -182,8 +186,81 @@ impl Settings {
             template,
             context,
         };
-        Ok((model, ReplicaSet::new(groups, limits, routing)?))
+        let mut pool = ReplicaSet::new(groups, limits, routing)?;
+        if self.prime_graphs {
+            prime(&mut pool, &widths, routing)?;
+        }
+        Ok((model, pool))
     }
+}
+
+// Exercise each exact width on every replica. Keep generated data out
+// of the prefix trie and fail startup if captures spill into serving.
+fn prime(pool: &mut ReplicaSet<GroupBackend>, widths: &[usize], routing: Routing) -> Result<()> {
+    use infer_core::{Backend, FinishReason, Request, RequestState};
+    pool.set_routing(Routing::RoundRobin)?;
+    let start = Instant::now();
+    let replicas = pool.engines().len();
+    let mut tick = 0;
+    for &width in widths {
+        let n = replicas * width;
+        let before: Vec<_> = pool
+            .engines()
+            .iter()
+            .map(|e| e.backend().replay_stats())
+            .collect();
+        for id in 0..n as u64 {
+            pool.enqueue(
+                Request {
+                    id,
+                    prompt: vec![1],
+                    max_new_tokens: 4,
+                    eos: None,
+                    deadline: None,
+                },
+                tick,
+            )?;
+        }
+        let mut live: Vec<_> = (0..n as u64).collect();
+        let until = Instant::now() + Duration::from_secs(90);
+        while !live.is_empty() {
+            tick += 1;
+            pool.step(tick);
+            pool.drain_events().for_each(drop);
+            if Instant::now() > until || pool.engines().iter().any(|e| !e.backend().healthy()) {
+                return Err(format!("warmup failed for width {width}").into());
+            }
+            let mut failed = false;
+            live.retain(|&id| {
+                let Some(s) = pool.take_terminal(id) else {
+                    return true;
+                };
+                failed |= s.state != RequestState::Terminal(FinishReason::Length);
+                false
+            });
+            if failed {
+                return Err("unexpected warmup completion".into());
+            }
+            std::thread::yield_now();
+        }
+        for (e, b) in pool.engines().iter().zip(before) {
+            let a = e.backend().replay_stats();
+            if e.inflight()
+                || e.kv().leases() != 0
+                || e.kv().free() != e.kv().capacity()
+                || a.captures <= b.captures
+                || a.launches <= b.launches
+            {
+                return Err(format!(
+                    "graph {width} did not capture, replay and drain: {b:?} -> {a:?}"
+                )
+                .into());
+            }
+        }
+    }
+    pool.set_routing(routing)?;
+    eprintln!("prepared {widths:?} per replica in {:?}", start.elapsed());
+    Ok(())
 }
 
 async fn shutdown() {
@@ -209,11 +286,19 @@ async fn main() -> Result<()> {
     let start = Instant::now();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port.unwrap_or(8080))).await?;
     let (model, pool) = args.load()?;
-    let (broker, owner) = Broker::start(
+    let (broker, owner) = Broker::start_monitored(
         pool,
         Options {
             deadline: Duration::from_secs(args.deadline_s.unwrap_or(120).into()),
             ..Default::default()
+        },
+        infer_serve::lane::Monitor {
+            attach: if args.notify.unwrap_or(true) {
+                Some(GroupBackend::wake_on_receipt)
+            } else {
+                None
+            },
+            counters: GroupBackend::replay_stats,
         },
     )?;
     eprintln!(

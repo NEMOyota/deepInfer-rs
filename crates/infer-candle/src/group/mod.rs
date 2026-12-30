@@ -17,7 +17,7 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -71,10 +71,27 @@ struct Message {
     logits: Option<Vec<f32>>,
 }
 
+#[derive(Clone)]
+struct Mailbox {
+    tx: mpsc::Sender<Message>,
+    notify: Arc<OnceLock<thread::Thread>>,
+}
+impl Mailbox {
+    fn send(&self, msg: Message) -> Result<(), ()> {
+        self.tx.send(msg).map_err(|_| ())?;
+        // Publish first. The park token covers a receipt racing the owner's
+        // transition from its last empty poll to thread::park_timeout.
+        if let Some(owner) = self.notify.get() {
+            owner.unpark();
+        }
+        Ok(())
+    }
+}
+
 fn read_replies(
     mut socket: UnixStream,
     rank: usize,
-    sender: &mpsc::Sender<Message>,
+    sender: &Mailbox,
 ) -> Result<(), Box<dyn Error>> {
     let mut vocab = 0;
     while let Some(reply) = wire::read_frame::<Response>(&mut socket)? {
@@ -107,15 +124,11 @@ fn read_replies(
             return Ok(());
         }
     }
-    Ok(())
+    Err("worker closed the reply socket".into())
 }
 
 impl Peer {
-    fn launch(
-        worker: &Path,
-        init: Init,
-        sender: mpsc::Sender<Message>,
-    ) -> Result<Self, Box<dyn Error>> {
+    fn launch(worker: &Path, init: Init, sender: Mailbox) -> Result<Self, Box<dyn Error>> {
         let (mut cmd, child_end) = UnixStream::pair()?;
         cmd.set_write_timeout(Some(Duration::from_secs(5)))?;
         cmd.write_all(&wire::encode(&init)?)?;
@@ -154,6 +167,7 @@ struct InFlight {
 pub struct GroupBackend {
     peers: Vec<Peer>,
     replies: mpsc::Receiver<Message>,
+    notify: Arc<OnceLock<thread::Thread>>,
     active: Option<InFlight>,
     eos: Option<u32>,
     vocab: usize,
@@ -224,6 +238,11 @@ impl GroupBackend {
                 .to_vec()
         };
         let (tx, replies) = mpsc::channel();
+        let notify = Arc::new(OnceLock::new());
+        let tx = Mailbox {
+            tx,
+            notify: notify.clone(),
+        };
         let mut peers = Vec::with_capacity(world);
         for (rank, &device) in cfg.devices.iter().enumerate() {
             peers.push(Peer::launch(
@@ -250,6 +269,7 @@ impl GroupBackend {
         Ok(Self {
             peers,
             replies,
+            notify,
             active: None,
             eos: model.eos_token_id,
             vocab: model.vocab_size,
@@ -281,6 +301,13 @@ impl GroupBackend {
         Ok(())
     }
 
+    /// Register the sole polling thread once after loading. Benchmarks
+    /// that poll synchronously can omit this and incur no notifications.
+    pub fn wake_on_receipt(&self) -> Result<(), &'static str> {
+        self.notify
+            .set(thread::current())
+            .map_err(|_| "an owner is already registered")
+    }
     pub fn vocab_size(&self) -> usize {
         self.vocab
     }
@@ -445,6 +472,19 @@ impl Backend for GroupBackend {
 
     fn poll(&mut self, _: Tick) -> Vec<Completion> {
         let Some(flight) = &self.active else {
+            // An idle peer may die while another replica is serving.
+            if self.failed.is_none() {
+                match self.replies.try_recv() {
+                    Ok(msg) => self.fence(format!(
+                        "unexpected idle reply from rank {}: {:?}",
+                        msg.rank, msg.reply
+                    )),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.fence("idle workers disconnected".into())
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
             return vec![];
         };
         let (since, job) = (flight.since, flight.job);

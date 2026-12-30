@@ -49,6 +49,7 @@ async def complete(client, body, chat=False, stream=True):
         req["stream_options"] = {"include_usage": True}
     start = time.perf_counter_ns()
     chunks = []
+    first_text = None
     text = []
     tokens = []
     reason = usage = None
@@ -81,6 +82,8 @@ async def complete(client, body, chat=False, stream=True):
                 if ids:
                     chunks.append([us, len(ids)])
                 text.append(part["delta"]["content"] if chat else part["text"])
+                if text[-1] and first_text is None:
+                    first_text = us
             assert done
         else:
             doc = await r.json()
@@ -96,6 +99,7 @@ async def complete(client, body, chat=False, stream=True):
         assert reason == "length" and len(tokens) == body["max_tokens"]
     return dict(
         text="".join(text),
+        first_text_us=first_text,
         tokens=tokens,
         usage=usage,
         reason=reason,
@@ -210,6 +214,7 @@ async def run(args, callback):
                         except aiohttp.ClientConnectionError:
                             pass
                         await asyncio.sleep(0.05)
+                args.pid = p.pid
                 await callback(client, cfg, args)
         finally:
             if p.returncode is None:

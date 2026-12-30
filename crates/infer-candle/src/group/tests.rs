@@ -244,3 +244,27 @@ fn failed_tp_group_is_quarantined_while_its_neighbor_serves() {
         survivor.output.len()
     );
 }
+
+#[test]
+#[ignore = "requires two GPUs and the matching infer-worker binary"]
+fn idle_rank_exit_wakes_owner_before_next_admission() {
+    let mut g = group(Duration::from_secs(15));
+    g.wake_on_receipt().unwrap();
+    assert!(g.wake_on_receipt().is_err());
+    let victim = g.worker_ids()[1] as libc::pid_t;
+    let since = Instant::now();
+    // SAFETY: victim is an unreaped child owned by this live test group.
+    assert_eq!(unsafe { libc::kill(victim, libc::SIGKILL) }, 0);
+    let deadline = Duration::from_secs(5);
+    while g.healthy() && since.elapsed() < deadline {
+        thread::park_timeout(deadline.saturating_sub(since.elapsed()));
+        assert!(g.poll(0).is_empty());
+    }
+    assert!(!g.healthy() && g.fence_error().is_none());
+    assert!(since.elapsed() < deadline, "no rank exit notification");
+    eprintln!(
+        "idle rank loss fenced in {:?}: {:?}",
+        since.elapsed(),
+        g.failure()
+    );
+}

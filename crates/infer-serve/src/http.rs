@@ -264,6 +264,7 @@ async fn metrics(State(state): State<Shared>) -> String {
     let mut text = String::new();
     for (key, n) in [
         ("streams", m.streams as u64),
+        ("owner_polls_total", m.polls),
         ("rejected_total", m.rejected),
         ("aborted_total", m.aborted),
         ("completed_total", m.completed),
@@ -286,6 +287,10 @@ async fn metrics(State(state): State<Shared>) -> String {
             ("pages", r.pages as u64),
             ("free_pages", r.free as u64),
             ("leases", r.leased as u64),
+            ("graph_primes_total", r.graphs.primed),
+            ("graph_captures_total", r.graphs.captures),
+            ("graph_replays_total", r.graphs.launches),
+            ("eager_total", r.graphs.eager),
         ] {
             writeln!(text, "deepinfer_{key}{{replica=\"{i}\"}} {n}").unwrap()
         }

@@ -1,5 +1,6 @@
 //! A single owner serializes admission, cancellation, device retirement and KV
 //! release. Request consumers never block the owner and cannot reuse an ID.
+use infer_candle::ReplayStats;
 use infer_core::{Backend, FinishReason, Id, ReplicaSet, Request, RequestState, Token};
 use std::{
     collections::BTreeMap,
@@ -67,12 +68,14 @@ pub struct ReplicaStats {
     pub free: usize,
     pub leased: usize,
     pub busy: bool,
+    pub graphs: ReplayStats,
 }
 
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
     pub replicas: Vec<ReplicaStats>,
     pub streams: usize,
+    pub polls: u64,
     pub rejected: u64,
     pub aborted: u64,
     pub expired: u64,
@@ -173,7 +176,16 @@ struct Client {
     abandoned: bool,
 }
 
+pub type RegisterOwner<B> = fn(&B) -> Result<(), &'static str>;
+
+/// An optional device notification path. A deadline still bounds waits
+/// if a rank never manages to send its receipt.
+pub struct Monitor<B> {
+    pub attach: Option<RegisterOwner<B>>,
+    pub counters: fn(&B) -> ReplayStats,
+}
 struct Owner<B> {
+    monitor: Monitor<B>,
     pool: ReplicaSet<B>,
     clients: BTreeMap<Id, Client>,
     shared: Arc<Shared>,
@@ -186,6 +198,20 @@ impl Broker {
     pub fn start<B: Backend + Send + 'static>(
         pool: ReplicaSet<B>,
         opts: Options,
+    ) -> Result<(Self, Supervisor), String> {
+        Self::start_monitored(
+            pool,
+            opts,
+            Monitor {
+                attach: None,
+                counters: |_| ReplayStats::default(),
+            },
+        )
+    }
+    pub fn start_monitored<B: Backend + Send + 'static>(
+        pool: ReplicaSet<B>,
+        opts: Options,
+        monitor: Monitor<B>,
     ) -> Result<(Self, Supervisor), String> {
         if opts.pending == 0
             || opts.channel == 0
@@ -204,6 +230,7 @@ impl Broker {
             opts,
         });
         let mut owner = Owner {
+            monitor,
             watchdogs: vec![(0, Instant::now()); pool.engines().len()],
             pool,
             clients: BTreeMap::new(),
@@ -359,6 +386,7 @@ impl<B: Backend> Owner<B> {
                 free: e.kv().free(),
                 leased: e.kv().leases(),
                 busy: e.inflight(),
+                graphs: (self.monitor.counters)(e.backend()),
             }));
         self.stats.streams = self.clients.len();
         self.shared.stats.lock().unwrap().clone_from(&self.stats);
@@ -371,6 +399,7 @@ impl<B: Backend> Owner<B> {
                 self.pool.cancel(id, now);
             }
         }
+        self.stats.polls += 1;
         self.pool.step(now);
         self.pool.drain_events().for_each(drop);
         let mut progress = false;
@@ -445,6 +474,11 @@ impl<B: Backend> Owner<B> {
             }
         }
         let _guard = Guard(self.shared.clone());
+        if let Some(attach) = self.monitor.attach {
+            for engine in self.pool.engines() {
+                attach(engine.backend())?;
+            }
+        }
         loop {
             let now = self.shared.elapsed();
             let closing = self.shared.stopping();
@@ -459,12 +493,29 @@ impl<B: Backend> Owner<B> {
                     self.publish();
                     break;
                 }
+                // A worker can exit even when no request is in flight.
+                self.pool.step(now);
                 self.publish();
                 thread::park();
                 continue;
             }
             if !self.poll(now, closing)? {
-                thread::park_timeout(Duration::from_micros(50));
+                let wait = if self.monitor.attach.is_some() {
+                    // Incoming submissions, disconnects, consumption and rank
+                    // feedback all wake the owner. The timer is a safety net.
+                    let now = self.shared.elapsed();
+                    let remaining = self
+                        .clients
+                        .values()
+                        .filter(|c| c.deadline > now)
+                        .map(|c| c.deadline - now)
+                        .min()
+                        .unwrap_or(100_000);
+                    Duration::from_micros(remaining.min(100_000)).min(self.shared.opts.watchdog)
+                } else {
+                    Duration::from_micros(50)
+                };
+                thread::park_timeout(wait);
             }
         }
         Ok(())
