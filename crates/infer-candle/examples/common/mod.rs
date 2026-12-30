@@ -31,8 +31,9 @@ pub fn load(
         "cpu" | "cuda" | "flash" => (Kernels::Reference, vec![]),
         "scatter" => (Kernels::Scatter, vec![]),
         "rotary" => (Kernels::Rotary, vec![]),
-        "graph" | "tile64" | "tile128" => (
+        "graph" | "tile64" | "tile128" | "q8" => (
             match mode {
+                "q8" => Kernels::Q8(infer_candle::TileLimit::Rows64),
                 "tile64" => Kernels::Tiled(infer_candle::TileLimit::Rows64),
                 "tile128" => Kernels::Tiled(infer_candle::TileLimit::Rows128),
                 _ => Kernels::Rotary,

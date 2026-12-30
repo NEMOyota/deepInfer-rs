@@ -1,8 +1,8 @@
 //! Tensor-parallel geometry. Narrow projection weights before H2D. Both Q and KV
 //! are assigned in contiguous head ranges so each local query group is complete.
 use crate::checkpoint::{Slice, Weights};
+use crate::model::Matrix;
 use candle_core::{Result, Tensor};
-use candle_nn::Linear;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Partition {
@@ -42,7 +42,7 @@ impl Partition {
         })
     }
 
-    fn slice(self, axis: usize) -> Option<Slice> {
+    pub(crate) fn slice(self, axis: usize) -> Option<Slice> {
         (self.parts > 1).then_some(Slice {
             axis,
             rank: self.part,
@@ -56,21 +56,12 @@ impl Partition {
         h: usize,
         out: usize,
         bias: bool,
-    ) -> Result<Linear> {
-        let w = vb.get(&[out, h], "weight", self.slice(0))?;
-        let b = if bias {
-            Some(vb.get(&[out], "bias", self.slice(0))?)
-        } else {
-            None
-        };
-        Ok(Linear::new(w, b))
+    ) -> Result<Matrix> {
+        vb.matrix([out, h], self.slice(0), bias)
     }
 
-    pub(crate) fn row(&self, vb: Weights<'_>, h: usize, out: usize) -> Result<Linear> {
-        Ok(Linear::new(
-            vb.get(&[out, h], "weight", self.slice(1))?,
-            None,
-        ))
+    pub(crate) fn row(&self, vb: Weights<'_>, h: usize, out: usize) -> Result<Matrix> {
+        vb.matrix([out, h], self.slice(1), false)
     }
 }
 

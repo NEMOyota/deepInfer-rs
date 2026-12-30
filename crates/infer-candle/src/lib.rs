@@ -37,6 +37,8 @@ pub enum Kernels {
     Rotary,
     /// Use larger FlashInfer query tiles on packed prefill batches.
     Tiled(TileLimit),
+    /// Keep GGUF Q8_0 transformer matrices compressed on SM80+.
+    Q8(TileLimit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -48,14 +50,14 @@ pub enum TileLimit {
 impl Kernels {
     #[cfg(feature = "flashinfer")]
     fn rotary(self) -> bool {
-        matches!(self, Self::Rotary | Self::Tiled(_))
+        matches!(self, Self::Rotary | Self::Tiled(_) | Self::Q8(_))
     }
 
     /// Average packed query length, as in FlashInfer's SM80+ FA2 scheduler.
     /// A pure decode frame uses a fixed tile, including single-token GQA.
     #[cfg(any(feature = "flashinfer", test))]
     fn query_tile(self, tokens: usize, sequences: usize, group: usize) -> usize {
-        let Self::Tiled(limit) = self else {
+        let (Self::Tiled(limit) | Self::Q8(limit)) = self else {
             return 16;
         };
         if tokens <= sequences || sequences == 0 {

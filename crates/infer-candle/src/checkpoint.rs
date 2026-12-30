@@ -176,10 +176,17 @@ impl Checkpoint {
         Weights {
             db: self,
             prefix: String::new(),
+            compact: false,
         }
     }
 
-    fn tensor(&self, name: &str, shape: &[usize], slice: Option<Slice>) -> Result<Tensor> {
+    fn read<R>(
+        &self,
+        name: &str,
+        shape: &[usize],
+        slice: Option<Slice>,
+        consume: impl FnOnce(Encoding, Vec<usize>, &[u8]) -> Result<R>,
+    ) -> Result<R> {
         let source = self
             .index
             .weight_map
@@ -247,26 +254,66 @@ impl Checkpoint {
             }
             len /= parts;
         }
-        match info.encoding {
-            Encoding::Float(dtype) => TensorView::new(dtype, local, &buf[..len])
+        consume(info.encoding, local, &buf[..len])
+    }
+
+    fn tensor(&self, name: &str, shape: &[usize], slice: Option<Slice>) -> Result<Tensor> {
+        self.read(name, shape, slice, |kind, local, bytes| match kind {
+            Encoding::Float(dtype) => TensorView::new(dtype, local, bytes)
                 .map_err(candle_core::Error::wrap)?
                 .load(&self.device)?
                 .to_dtype(self.dtype),
-            Encoding::Q8 => gguf::expand(&buf[..len], local, self.dtype, &self.device),
-        }
+            Encoding::Q8 => gguf::expand(bytes, local, self.dtype, &self.device),
+        })
     }
 }
 
 pub(super) struct Weights<'a> {
     db: &'a Checkpoint,
     prefix: String,
+    compact: bool,
 }
 impl<'a> Weights<'a> {
     pub fn pp(&self, part: impl std::fmt::Display) -> Self {
         Self {
             db: self.db,
+            compact: self.compact,
             prefix: format!("{}{part}.", self.prefix),
         }
+    }
+
+    pub fn compact(mut self, enabled: bool) -> Self {
+        self.compact = enabled;
+        self
+    }
+
+    pub fn matrix(
+        &self,
+        shape: [usize; 2],
+        slice: Option<Slice>,
+        bias: bool,
+    ) -> Result<crate::model::Matrix> {
+        use crate::model::Matrix;
+        #[cfg(feature = "flashinfer")]
+        if self.compact {
+            if bias {
+                candle_core::bail!("compressed linear does not support bias")
+            }
+            let name = format!("{}weight", self.prefix);
+            return self.db.read(&name, &shape, slice, |kind, dims, bytes| {
+                if !matches!(kind, Encoding::Q8) {
+                    candle_core::bail!("expected Q8_0 weight {name}")
+                }
+                crate::flash::Q8::pack(bytes, dims[0], dims[1], self.device()).map(Matrix::Q8)
+            });
+        }
+        let w = self.get(&shape, "weight", slice)?;
+        let b = if bias {
+            Some(self.get(&shape[..1], "bias", slice)?)
+        } else {
+            None
+        };
+        Ok(Matrix::Dense(candle_nn::Linear::new(w, b)))
     }
 
     pub fn device(&self) -> &Device {

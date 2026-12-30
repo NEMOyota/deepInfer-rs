@@ -70,17 +70,33 @@ impl Config {
         Ok(())
     }
 }
+pub(crate) enum Matrix {
+    Dense(Linear),
+    #[cfg(feature = "flashinfer")]
+    Q8(crate::flash::Q8),
+}
+
+impl candle_core::Module for Matrix {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(op) => op.forward(x),
+            #[cfg(feature = "flashinfer")]
+            Self::Q8(op) => op.forward(x),
+        }
+    }
+}
+
 struct Layer {
     input: RmsNorm,
     post: RmsNorm,
     qk_norm: Option<(RmsNorm, RmsNorm)>,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    o: Matrix,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
     cache: Cache,
 }
 pub struct Model {
@@ -139,7 +155,11 @@ impl Model {
                 let n = config.vocab_size / world;
                 Linear::new(embed.embeddings().narrow(0, rank * n, n)?, None)
             } else {
-                split.column(vb.pp("lm_head"), h, config.vocab_size, false)?
+                Linear::new(
+                    vb.pp("lm_head")
+                        .get(&[config.vocab_size, h], "weight", split.slice(0))?,
+                    None,
+                )
             }
         } else if config.tie_word_embeddings {
             Linear::new(embed.embeddings().clone(), None)
@@ -164,8 +184,9 @@ impl Model {
         let cos = angles.cos()?.to_dtype(dtype)?;
         let sin = angles.sin()?.to_dtype(dtype)?;
         let mut layers = Vec::new();
+        let blocks = base.pp("layers").compact(matches!(kernels, Kernels::Q8(_)));
         for n in 0..config.num_hidden_layers {
-            let layer = base.pp("layers").pp(n);
+            let layer = blocks.pp(n);
             let attn = layer.pp("self_attn");
             let mlp = layer.pp("mlp");
             let ff = config.intermediate_size;

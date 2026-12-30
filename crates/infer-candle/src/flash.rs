@@ -23,6 +23,8 @@ macro_rules! pointer {
 }
 
 mod project;
+mod q8;
+pub(crate) use q8::Q8;
 #[cfg(feature = "parallel")]
 pub(crate) mod select;
 pub(crate) use project::project;
