@@ -96,3 +96,15 @@ python3 scripts/serve_fault.py "$BIN/infer-serve" "$RUN/model.json" "$RUN/failur
 ```
 
 `fault.json` 记录两条并发请求收到输出事件的时间、注入时点、受损副本指标、错误事件和后继请求。测试验证受影响组的两个工作进程都退出，另一组生成完整的 160 个 token，并服务后继请求。最终检查空闲页与在途租约。不能用服务启动成功代替以上证据。
+
+## 首字与输出连续性
+
+`benchmarks/http-tail.json` 用于定位正在解码的请求遇到新输入时的停顿。它包括错峰、4 个受影响请求遇到 4 条长输入、分波、突发与全长输入。可在上面的 `serve_load.py` 命令替换计划。性能测量时保持 `step_trace` 未设置。
+
+```sh
+python3 scripts/serve_tails.py --windows "$RUN"/{a1,b1,b2,a2}
+```
+
+单独启动一份诊断服务，在 JSON 配置中增加 `"step_trace": "/absolute/new/directory/steps.csv"`，路径使用诊断输出目录下尚不存在的文件，确保父目录已存在。再次运行 `serve_load.py` 并让服务正常退出。通过 `python3 scripts/serve_tails.py --trace /absolute/new/directory > intervals.csv` 把事件与 HTTP 请求 ID、输出序号对齐。每行包含相邻两个输出之间经历的调度步数、同一副本累计处理的提示 token 数、最后一步内的解码行数和实测图命中情况。`server_gap_us` 是引擎看到的相邻回执时间差，包含进程间调度和通信。设备算子时间另用 Nsight 测量。
+
+诊断只在内存中暂存前 1,048,576 条事件，退出时写入文件。超出上限会返回错误。调度事件只记录请求编号、数量和时间等元数据，不记录提示或输出 token。压测客户端的 `raw.jsonl` 单独保存了每条输出，仅在可留存输入输出的测试环境中使用。

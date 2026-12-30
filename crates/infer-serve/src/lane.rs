@@ -1,5 +1,6 @@
 //! A single owner serializes admission, cancellation, device retirement and KV
 //! release. Request consumers never block the owner and cannot reuse an ID.
+use crate::trace::StepTrace;
 use infer_candle::ReplayStats;
 use infer_core::{Backend, FinishReason, Id, ReplicaSet, Request, RequestState, Token};
 use std::{
@@ -23,6 +24,8 @@ pub struct Options {
     pub deadline: Duration,
     /// Stop reporting a healthy engine if all receipts go missing.
     pub watchdog: Duration,
+    /// Write a bounded, token-free schedule trace at shutdown for diagnostics.
+    pub step_trace: Option<std::path::PathBuf>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -31,6 +34,7 @@ impl Default for Options {
             channel: 8,
             deadline: Duration::from_secs(120),
             watchdog: Duration::from_secs(60),
+            step_trace: None,
         }
     }
 }
@@ -203,6 +207,7 @@ struct Owner<B> {
     input: input::Receiver<Submit>,
     stats: Stats,
     watchdogs: Vec<(u64, Instant)>,
+    trace: Option<StepTrace>,
 }
 
 impl Broker {
@@ -231,6 +236,12 @@ impl Broker {
         {
             return Err("queue capacities and timeouts must be positive".into());
         }
+        let trace = opts
+            .step_trace
+            .as_deref()
+            .map(StepTrace::create)
+            .transpose()
+            .map_err(|e| format!("create engine trace: {e}"))?;
         let (tx, input) = input::sync_channel(opts.pending);
         let shared = Arc::new(Shared {
             origin: Instant::now(),
@@ -241,6 +252,7 @@ impl Broker {
             opts,
         });
         let mut owner = Owner {
+            trace,
             monitor,
             watchdogs: vec![(0, Instant::now()); pool.engines().len()],
             pool,
@@ -412,7 +424,20 @@ impl<B: Backend> Owner<B> {
         }
         self.stats.polls += 1;
         self.pool.step(now);
-        self.pool.drain_events().for_each(drop);
+        if let Some(trace) = &mut self.trace {
+            // Borrow the counter snapshots before draining the event queues.
+            let end = self
+                .pool
+                .engines()
+                .iter()
+                .map(|e| (self.monitor.counters)(e.backend()))
+                .collect::<Vec<_>>();
+            for (idx, event) in self.pool.drain_events() {
+                trace.record(idx, event, || (self.stats.replicas[idx].graphs, end[idx]));
+            }
+        } else {
+            self.pool.drain_events().for_each(drop);
+        }
         let output_limit = self.pool.engines()[0].limits().output;
         let mut retry = false;
         let pool = &mut self.pool;
@@ -505,6 +530,11 @@ impl<B: Backend> Owner<B> {
                 if closing {
                     self.pool.clear_prefix();
                     self.publish();
+                    if let Some(trace) = self.trace.take() {
+                        trace
+                            .flush()
+                            .map_err(|e| format!("finish engine trace: {e}"))?;
+                    }
                     break;
                 }
                 // A worker can exit even when no request is in flight.

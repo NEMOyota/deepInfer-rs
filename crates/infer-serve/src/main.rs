@@ -50,6 +50,7 @@ struct Settings {
     #[serde(default)]
     prime_graphs: bool,
     notify: Option<bool>,
+    step_trace: Option<PathBuf>,
 }
 
 impl Settings {
@@ -289,6 +290,7 @@ async fn main() -> Result<()> {
     let (broker, owner) = Broker::start_monitored(
         pool,
         Options {
+            step_trace: args.step_trace.clone(),
             deadline: Duration::from_secs(args.deadline_s.unwrap_or(120).into()),
             ..Default::default()
         },

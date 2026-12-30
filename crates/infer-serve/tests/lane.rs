@@ -238,3 +238,50 @@ async fn resume_only_after_a_full_channel_becomes_writable() {
         assert_eq!(handle.stats().replicas[0].leased, 0);
     }
 }
+
+#[tokio::test]
+async fn opt_in_trace_is_per_replica_and_does_not_overwrite_logs() {
+    let path = std::env::temp_dir().join(format!(
+        "infer-trace-{}-{}.csv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let opts = Options {
+        step_trace: Some(path.clone()),
+        ..Default::default()
+    };
+    let (handle, thread) = launch(0, 2, opts.clone());
+    let s = handle.submit(vec![77777777; 4], 3, None).await.unwrap();
+    let t = handle.submit(vec![11111; 4], 3, None).await.unwrap();
+    assert_eq!(drain(s).await.0.len(), 3);
+    assert_eq!(drain(t).await.0.len(), 3);
+    thread.shutdown().unwrap();
+    let log = std::fs::read_to_string(&path).unwrap();
+    for (kind, expected) in [
+        ("enqueue", 2),
+        ("submit", 6),
+        ("receipt", 6),
+        ("emit", 6),
+        ("finish", 2),
+    ] {
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.split(',').nth(3) == Some(kind))
+                .count(),
+            expected
+        );
+    }
+    assert!(!log.contains("77777777"));
+    let engines = ReplicaSet::new(
+        vec![Simulator::default()],
+        Limits::default(),
+        Routing::RoundRobin,
+    )
+    .unwrap();
+    assert!(Broker::start(engines, opts).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+    std::fs::remove_file(path).unwrap();
+}

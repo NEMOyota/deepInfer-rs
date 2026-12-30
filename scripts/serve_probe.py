@@ -53,7 +53,7 @@ async def complete(client, body, chat=False, stream=True):
     first_text = None
     text = []
     tokens = []
-    reason = usage = None
+    reason = usage = request_id = None
     async with client.post(path, json=req) as r:
         if r.status != 200:
             raise RuntimeError((r.status, await r.text()))
@@ -70,7 +70,10 @@ async def complete(client, body, chat=False, stream=True):
                     done = True
                     continue
                 row = json.loads(data)
-                assert "error" not in row, row
+                assert "error" not in row
+                if request_id is None:
+                    request_id = row["id"]
+                assert row["id"] == request_id, row
                 if row.get("usage"):
                     assert usage is None and not row["choices"]
                     usage = row["usage"]
@@ -89,6 +92,7 @@ async def complete(client, body, chat=False, stream=True):
         else:
             doc = await r.json()
             usage = doc["usage"]
+            request_id = doc["id"]
             choice = doc["choices"][0]
             text.append(choice["message"]["content"] if chat else choice["text"])
             tokens = choice["token_ids"]
@@ -99,6 +103,7 @@ async def complete(client, body, chat=False, stream=True):
     if body.get("ignore_eos"):
         assert reason == "length" and len(tokens) == body["max_tokens"]
     return dict(
+        request_id=request_id,
         text="".join(text),
         first_text_us=first_text,
         tokens=tokens,
