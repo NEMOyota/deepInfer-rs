@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Deserialize)]
 struct Window {
+    pages: Option<usize>,
     case: String,
     round: i32,
     prompts: Vec<usize>,
@@ -28,6 +29,7 @@ struct Window {
 }
 #[derive(Deserialize)]
 struct Case {
+    pages: Option<usize>,
     name: String,
     chunk: usize,
     budget: usize,
@@ -78,7 +80,7 @@ impl Backend for Teacher {
 fn schedule(raw: &[Window], config: &[Case]) -> Result<Vec<(String, BatchPlan)>, Box<dyn Error>> {
     let first = config.first().ok_or("empty plan")?;
     let limits = Limits {
-        pages: 2048,
+        pages: first.pages.unwrap_or(2048),
         page_size: 16,
         active: 128,
         queue: 128,
@@ -101,7 +103,9 @@ fn schedule(raw: &[Window], config: &[Case]) -> Result<Vec<(String, BatchPlan)>,
             .iter()
             .find(|c| c.name == window.case)
             .ok_or("missing case")?;
-        if c.chunk != first.chunk
+        if c.pages != first.pages
+            || c.pages.unwrap_or(2048) != window.pages.unwrap_or(2048)
+            || c.chunk != first.chunk
             || c.budget != first.budget
             || c.prompts != window.prompts
             || c.decode != window.decode
@@ -168,7 +172,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|line| Ok(serde_json::from_str(&line?)?))
         .collect::<Result<_, Box<dyn Error>>>()?;
     let steps = schedule(&raw, &config)?;
-    let mut model = common::load(weights, mode, 2048, 16, true)?;
+    let pages = config[0].pages.unwrap_or(2048);
+    let mut model = common::load(weights, mode, pages, 16, true)?;
     let mut file = BufWriter::new(File::create_new(format!("{prefix}.f32"))?);
     let mut log = BufWriter::new(File::create_new(format!("{prefix}.jsonl"))?);
     let mut probes = 0;
