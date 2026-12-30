@@ -22,6 +22,8 @@ def stream(root, name, target):
         s for s in json.loads((root / "plan.json").read_text()) if s["name"] == name
     )
     assert not spec.get("shared") and 0 <= target < len(spec["prompts"])
+    if "token_ids" in spec:
+        raise ValueError("trace replay currently regenerates synthetic prompts only")
     owner, _, emitted = parse(root / "steps.csv")
     orders = defaultdict(dict)
     with (root / "steps.csv").open() as src:

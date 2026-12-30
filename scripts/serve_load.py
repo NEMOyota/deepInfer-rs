@@ -19,11 +19,21 @@ def build(case, cfg, seed):
     family = case.get("families", [0] * len(sizes))
     assert len(family) == len(sizes)
     bodies = []
+    fixed = case.get("token_ids")
+    if fixed is not None and (prefix or len(fixed) != len(sizes)):
+        raise ValueError(
+            "token_ids requires one complete prompt per slot and no synthetic shared prefix"
+        )
     for i, n in enumerate(sizes):
         assert n > prefix
-        ids = prompt(100000 + 256 * seed + family[i], prefix) + prompt(
-            10000 + 256 * seed + i if prefix else i, n - prefix
-        )
+        if fixed is not None:
+            ids = fixed[i]
+            if len(ids) != n or any(type(t) is not int or t < 0 for t in ids):
+                raise ValueError(f"invalid token IDs for slot {i}")
+        else:
+            ids = prompt(100000 + 256 * seed + family[i], prefix) + prompt(
+                10000 + 256 * seed + i if prefix else i, n - prefix
+            )
         bodies.append(
             dict(
                 prompt=ids,
