@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [features]
+snapshots = ["cuda"]
 cuda = ["dep:cudarc", "dep:infer-q8"]
 
 [dependencies]
@@ -18,4 +19,8 @@ tempfile = "3"
 
 [[example]]
 name = "moe_replay"
+required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_text"
 required-features = ["cuda"]

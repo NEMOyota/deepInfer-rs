@@ -1,0 +1,221 @@
+//! One text sequence with contiguous layer partitions. Captured and eager
+//! execution use the same per-stage buffers and never share state across
+//! sessions. This backend stops before sparse index selection becomes necessary.
+use super::*;
+use crate::qwen4::{HIDDEN, History, INPUT_BYTES, LAYERS, MAX_CHUNK, MAX_CONTEXT, TextLayout};
+use layer::{Head, Input, Layer, Scratch};
+use std::ops::Range;
+use storage::Loader;
+mod ffi;
+mod layer;
+mod storage;
+
+struct Stage<'r> {
+    graph: Option<CudaGraph>,
+    rank: &'r Rank,
+    input: Option<Input>,
+    layers: Vec<Layer<'r>>,
+    head: Option<Head>,
+    scratch: Scratch,
+}
+impl<'r> Stage<'r> {
+    fn load(
+        r: &'r Rank,
+        db: &Checkpoint,
+        range: Range<usize>,
+        max_chunk: usize,
+        vocab: usize,
+    ) -> Result<Self> {
+        let l = Loader {
+            rank: r,
+            db,
+            prefix: String::new(),
+        };
+        let start = range.start == 0;
+        let end = range.end == LAYERS;
+        let input = start.then(|| Input::load(&l, vocab)).transpose()?;
+        let layers = range
+            .map(|i| Layer::load(r, db, i))
+            .collect::<Result<Vec<_>>>()?;
+        let head = end.then(|| Head::load(&l, vocab)).transpose()?;
+        let scratch = Scratch::new(r, max_chunk, vocab)?;
+        r.synchronize()?;
+        Ok(Self {
+            graph: None,
+            rank: r,
+            input,
+            layers,
+            head,
+            scratch,
+        })
+    }
+    fn enter(&self) -> Result<()> {
+        self.rank
+            .stream
+            .context()
+            .bind_to_thread()
+            .map_err(Error::wrap)
+    }
+    fn submit(&mut self, m: usize) -> Result<()> {
+        let b = &mut self.scratch;
+        if let Some(embedding) = &self.input {
+            embedding.run(b, m)?;
+        }
+        for layer in &mut self.layers {
+            layer.forward(b, m)?;
+        }
+        if let Some(head) = &self.head {
+            head.run(b, m)?;
+        }
+        Ok(())
+    }
+    fn forward(&mut self, m: usize, start: usize) -> Result<Vec<f32>> {
+        #[cfg(feature = "snapshots")]
+        if let Some((_, pos)) = &mut self.scratch.snapshot {
+            *pos = start;
+        }
+        self.scratch.pos.upload(self.rank, &[start as i32])?;
+        if m == 1
+            && let Some(graph) = &self.graph
+        {
+            graph.launch().map_err(Error::wrap)?;
+        } else {
+            self.submit(m)?;
+        }
+        if self.head.is_none() {
+            self.scratch.hidden.read(self.rank, m * 8192)
+        } else {
+            self.scratch
+                .logits
+                .read(self.rank, self.scratch.logits.len())
+        }
+    }
+}
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        let _ = self.enter();
+        let _ = self.rank.synchronize();
+    }
+}
+
+pub struct Session<'r> {
+    layout: TextLayout,
+    history: History,
+    cursor: usize,
+    max_chunk: usize,
+    poisoned: bool,
+    stages: Vec<Stage<'r>>,
+}
+impl<'r> Session<'r> {
+    /// Supply independent ranks with complete local experts. Each stage
+    /// includes a contiguous interval of layers and transfers four streams
+    /// once at the stage boundary. No per-layer all-reduce is required.
+    pub fn load(db: &Checkpoint, ranks: &'r [Rank], max_chunk: usize) -> Result<Self> {
+        let layout = TextLayout::open(db)?;
+        if ranks.is_empty() || ranks.len() > LAYERS / 2 || !(1..=MAX_CHUNK).contains(&max_chunk) {
+            candle_core::bail!("invalid layer partition or chunk limit")
+        }
+        let full = db.shape()?.partition(1, 1, 0)?;
+        let mut stages = vec![];
+        for (i, r) in ranks.iter().enumerate() {
+            if r.part != full {
+                candle_core::bail!("this layer split needs full local experts")
+            }
+            let range = i * LAYERS / ranks.len()..(i + 1) * LAYERS / ranks.len();
+            r.stream.context().bind_to_thread().map_err(Error::wrap)?;
+            stages.push(Stage::load(r, db, range, max_chunk, layout.vocabulary())?);
+        }
+        Ok(Self {
+            layout,
+            history: History::default(),
+            cursor: 0,
+            max_chunk,
+            poisoned: false,
+            stages,
+        })
+    }
+    /// Save diagnostic activations to a fresh directory during an eager run.
+    /// Enabling snapshots synchronizes GPU work at each layer boundary.
+    #[cfg(feature = "snapshots")]
+    pub fn enable_snapshots(&mut self, root: &std::path::Path) -> Result<()> {
+        if self.cursor != 0 || self.stages.iter().any(|s| s.graph.is_some()) {
+            candle_core::bail!("a snapshot run requires a fresh eager session")
+        }
+        std::fs::create_dir(root)?;
+        for stage in &mut self.stages {
+            stage.scratch.snapshot = Some((root.into(), 0));
+        }
+        Ok(())
+    }
+    pub fn eos(&self) -> u32 {
+        self.layout.eos()
+    }
+    pub fn position(&self) -> usize {
+        self.cursor
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        self.poisoned = true;
+        for stage in &mut self.stages {
+            stage.enter()?;
+            for layer in &mut stage.layers {
+                layer.reset(stage.rank)?;
+            }
+            stage.rank.synchronize()?;
+        }
+        self.cursor = 0;
+        self.history = History::default();
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Run one eager token, capture the identical enqueue path, then clear
+    /// recurrent state. Only available at the beginning of a sequence.
+    pub fn capture_decode(&mut self, seed: u32) -> Result<()> {
+        if self.cursor != 0 || self.stages.iter().any(|s| s.graph.is_some()) {
+            candle_core::bail!("capture requires a new session")
+        }
+        #[cfg(feature = "snapshots")]
+        if self.stages.iter().any(|s| s.scratch.snapshot.is_some()) {
+            candle_core::bail!("cannot capture diagnostic copies")
+        }
+        self.forward(&[seed])?;
+        self.poisoned = true;
+        let mut graphs = Vec::new();
+        for stage in &mut self.stages {
+            stage.enter()?;
+            graphs.push(stage.rank.capture(|| stage.submit(1))?);
+        }
+        for (stage, graph) in self.stages.iter_mut().zip(graphs) {
+            stage.graph = Some(graph);
+        }
+        self.reset()
+    }
+    /// Return full logits for the last supplied token. Invalid host input
+    /// cannot change state. An asynchronous error requires a reset.
+    pub fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        let m = ids.len();
+        if self.poisoned || m == 0 || m > self.max_chunk || self.cursor + m > MAX_CONTEXT {
+            candle_core::bail!("invalid chunk or decoder state")
+        }
+        let mut features = vec![0; INPUT_BYTES * m];
+        let next = self.layout.lookup(self.history, ids, &mut features)?;
+        self.poisoned = true;
+        let mut output = vec![];
+        for (i, stage) in self.stages.iter_mut().enumerate() {
+            stage.enter()?;
+            if i == 0 {
+                stage.scratch.id.upload(stage.rank, ids)?;
+                stage.scratch.bytes.upload(stage.rank, &features)?;
+            } else {
+                stage.scratch.hidden.upload(stage.rank, &output)?;
+            }
+            output = stage.forward(m, self.cursor)?;
+        }
+        if !output.iter().all(|x| x.is_finite()) {
+            candle_core::bail!("non-finite Qwen4 logits at {}", self.cursor)
+        }
+        self.history = next;
+        self.cursor += m;
+        self.poisoned = false;
+        Ok(output)
+    }
+}

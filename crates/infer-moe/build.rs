@@ -1,5 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
+    println!("cargo:rerun-if-changed=native/qwen");
     println!("cargo:rerun-if-changed=native/routed.cu");
     for key in ["CUDA_HOME", "CUDA_COMPUTE_CAP"] {
         println!("cargo:rerun-if-env-changed={key}");
@@ -20,7 +21,15 @@ fn main() {
             .arg(format!(
                 "-gencode=arch=compute_{arch},code=[sm_{arch},compute_{arch}]"
             ))
-            .args(["native/routed.cu", "-o"])
+            .args([
+                "native/routed.cu",
+                "native/qwen/recurrent.cu",
+                "native/qwen/attention.cu",
+                "native/qwen/streams.cu",
+                "native/qwen/lookup.cu",
+                "native/qwen/blas.cu",
+                "-o"
+            ])
             .arg(out.join("librouted.a"))
             .status()
             .expect("start nvcc")
@@ -35,6 +44,7 @@ fn main() {
         );
     }
     println!("cargo:rustc-link-lib=static=routed");
+    println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=cudart");
     println!("cargo:rustc-link-lib=stdc++");
 }

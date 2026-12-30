@@ -13,7 +13,7 @@ unsafe extern "C" {
         first_k: i32,
         stream: *mut c_void,
     ) -> i32;
-    fn infer_six_run(
+    pub(super) fn infer_six_run(
         g: u64,
         u: u64,
         d: u64,
@@ -64,10 +64,10 @@ pub enum Dispatch {
 
 /// Routed part of one layer only. The shared expert and router are independent.
 pub struct Experts<'r> {
-    rank: &'r Rank,
-    gate: CudaSlice<u32>,
-    up: CudaSlice<u32>,
-    down: CudaSlice<u32>,
+    pub(super) rank: &'r Rank,
+    pub(super) gate: CudaSlice<u32>,
+    pub(super) up: CudaSlice<u32>,
+    pub(super) down: CudaSlice<u32>,
 }
 fn product(dims: &[usize]) -> Result<usize> {
     dims.iter()
