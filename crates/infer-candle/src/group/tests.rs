@@ -206,11 +206,21 @@ fn failed_tp_group_is_quarantined_while_its_neighbor_serves() {
     let start = Instant::now();
     // SAFETY: the same stopped worker is still owned by the test.
     assert_eq!(unsafe { libc::kill(victim, libc::SIGKILL) }, 0);
+    let mut progress_during_fence = 0;
     while pool.inflight() {
         assert!(start.elapsed() < Duration::from_secs(15));
         pool.step(start.elapsed().as_micros() as u64);
+        let e = &pool.engines()[0];
+        if e.backend().reaping.is_some() {
+            assert!(!e.backend().healthy() && e.inflight() && e.kv().leases() > 0);
+            assert!(pool.take_terminal(1).is_none());
+            progress_during_fence = pool.engines()[1].metrics.output;
+        }
         std::thread::yield_now();
     }
+    eprintln!(
+        "healthy replica generated {progress_during_fence} tokens before failed group retirement"
+    );
     let first = pool.take_terminal(1).unwrap();
     assert!(matches!(
         first.state,

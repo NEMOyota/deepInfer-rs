@@ -178,6 +178,7 @@ pub struct GroupBackend {
     stats: ReplayStats,
     failed: Option<String>,
     unfenced: bool,
+    reaping: Option<mpsc::Receiver<Result<(), String>>>,
 }
 
 impl GroupBackend {
@@ -280,6 +281,7 @@ impl GroupBackend {
             stats: ReplayStats::default(),
             failed: None,
             unfenced: false,
+            reaping: None,
         })
     }
 
@@ -340,14 +342,50 @@ impl GroupBackend {
         for p in &mut self.peers {
             let _ = p.child.kill();
         }
-        for p in &mut self.peers {
-            if let Err(e) = p.child.wait() {
-                self.unfenced = true;
-                if let Some(reason) = &mut self.failed {
-                    reason.push_str(&format!(", wait failed: {e}"));
+        // Waiting for CUDA teardown can take hundreds of milliseconds.
+        // Quarantine this replica immediately while the owner keeps polling
+        // healthy groups. The error receipt still needs a completed fence.
+        let mut peers = std::mem::take(&mut self.peers);
+        let (done, rx) = mpsc::sync_channel(1);
+        let notify = self.notify.clone();
+        match thread::Builder::new()
+            .name("tp-reaper".into())
+            .spawn(move || {
+                let mut status = Ok(());
+                for p in &mut peers {
+                    if let Err(e) = p.child.wait() {
+                        status = Err(format!("wait failed: {e}"));
+                    }
                 }
-            }
+                drop(peers);
+                let _ = done.send(status);
+                if let Some(t) = notify.get() {
+                    t.unpark();
+                }
+            }) {
+            Ok(_) => self.reaping = Some(rx),
+            Err(e) => self.fail_fence(format!("reaper unavailable: {e}")),
         }
+    }
+
+    fn fail_fence(&mut self, reason: String) {
+        self.unfenced = true;
+        if let Some(why) = &mut self.failed {
+            why.push_str(&format!(", {reason}"));
+        }
+    }
+
+    fn poll_fence(&mut self) -> bool {
+        if let Some(rx) = &self.reaping {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => self.fail_fence("lost reaper".into()),
+                Ok(Err(reason)) => self.fail_fence(reason),
+                Ok(Ok(())) => {}
+            }
+            self.reaping = None;
+        }
+        !self.unfenced
     }
 
     fn take_reply(&mut self, msg: Message) -> Result<bool, String> {
@@ -401,7 +439,7 @@ impl GroupBackend {
     }
 
     fn retire(&mut self) -> Vec<Completion> {
-        if self.unfenced {
+        if self.failed.is_some() && !self.poll_fence() {
             return vec![];
         }
         let flight = self.active.take().unwrap();
@@ -473,7 +511,9 @@ impl Backend for GroupBackend {
     fn poll(&mut self, _: Tick) -> Vec<Completion> {
         let Some(flight) = &self.active else {
             // An idle peer may die while another replica is serving.
-            if self.failed.is_none() {
+            if self.failed.is_some() {
+                self.poll_fence();
+            } else {
                 match self.replies.try_recv() {
                     Ok(msg) => self.fence(format!(
                         "unexpected idle reply from rank {}: {:?}",
@@ -510,11 +550,13 @@ impl Backend for GroupBackend {
 
 impl Drop for GroupBackend {
     fn drop(&mut self) {
-        if self.failed.is_some() {
-            return;
-        }
-        if self.active.is_some() {
+        if self.failed.is_none() && self.active.is_some() {
             self.fence("shutdown during pending execution".into());
+        }
+        if self.failed.is_some() {
+            if let Some(rx) = self.reaping.take() {
+                let _ = rx.recv();
+            }
             return;
         }
         for peer in &mut self.peers {
