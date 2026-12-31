@@ -10,6 +10,42 @@ mod ffi;
 mod layer;
 mod storage;
 
+// One (id, score) pair per CUDA block and one for the final reduction.
+const OUTPUT_WORDS: usize = 2 * (256 + 1);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Greedy {
+    pub id: u32,
+    pub logit: f32,
+}
+fn argmax(
+    rank: &Rank,
+    logits: &storage::Buffer<f32>,
+    work: &storage::Buffer<u32>,
+) -> Result<Greedy> {
+    let n = logits.len();
+    if n == 0 || n > i32::MAX as usize - 65536 || work.len() < OUTPUT_WORDS {
+        candle_core::bail!("bad vocabulary or greedy reduction storage")
+    }
+    // SAFETY: separate [n] input and 257 pairs. The read below drains this stream.
+    check(unsafe {
+        ffi::infer_four_best(
+            logits.ptr(),
+            n as _,
+            work.ptr(),
+            rank.stream.cu_stream().cast(),
+        )
+    })?;
+    let words = work.read(rank, 2)?;
+    let best = Greedy {
+        id: words[0],
+        logit: f32::from_bits(words[1]),
+    };
+    if !best.logit.is_finite() || best.id as usize >= n {
+        candle_core::bail!("invalid Qwen4 scores")
+    }
+    Ok(best)
+}
+
 /// Which reduction order the model uses for a sequence. Choose before
 /// creating the CUDA Graph. Switching order mid-sequence invalidates state.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +120,7 @@ impl<'r> Stage<'r> {
         }
         Ok(())
     }
-    fn forward(&mut self, m: usize, start: usize) -> Result<Vec<f32>> {
+    fn forward(&mut self, m: usize, start: usize) -> Result<()> {
         #[cfg(feature = "snapshots")]
         if let Some((_, pos)) = &mut self.scratch.snapshot {
             *pos = start;
@@ -97,13 +133,7 @@ impl<'r> Stage<'r> {
         } else {
             self.submit(m)?;
         }
-        if self.head.is_none() {
-            self.scratch.hidden.read(self.rank, m * 8192)
-        } else {
-            self.scratch
-                .logits
-                .read(self.rank, self.scratch.logits.len())
-        }
+        Ok(())
     }
 }
 impl Drop for Stage<'_> {
@@ -222,6 +252,21 @@ impl<'r> Session<'r> {
     /// Return full logits for the last supplied token. Invalid host input
     /// cannot change state. An asynchronous error requires a reset.
     pub fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.step(ids, |stage| {
+            let logits = &stage.scratch.logits;
+            let output = logits.read(stage.rank, logits.len())?;
+            if !output.iter().all(|x| x.is_finite()) {
+                candle_core::bail!("non-finite Qwen4 logits")
+            }
+            Ok(output)
+        })
+    }
+    /// Reduce the full vocabulary on the last GPU. The two result words
+    /// include a finite check over every logit and a stable token-ID tie break.
+    pub fn greedy(&mut self, ids: &[u32]) -> Result<Greedy> {
+        self.step(ids, |s| argmax(s.rank, &s.scratch.logits, &s.scratch.best))
+    }
+    fn step<T>(&mut self, ids: &[u32], read: impl FnOnce(&Stage<'r>) -> Result<T>) -> Result<T> {
         let m = ids.len();
         if self.poisoned || m == 0 || m > self.max_chunk || self.cursor + m > MAX_CONTEXT {
             candle_core::bail!("invalid chunk or decoder state")
@@ -238,14 +283,55 @@ impl<'r> Session<'r> {
             } else {
                 stage.scratch.hidden.upload(stage.rank, &output)?;
             }
-            output = stage.forward(m, self.cursor)?;
+            stage.forward(m, self.cursor)?;
+            if stage.head.is_none() {
+                output = stage.scratch.hidden.read(stage.rank, m * 8192)?;
+            }
         }
-        if !output.iter().all(|x| x.is_finite()) {
-            candle_core::bail!("non-finite Qwen4 logits at {}", self.cursor)
-        }
+        let output = read(self.stages.last().expect("checked nonempty ranks"))?;
         self.history = next;
         self.cursor += m;
         self.poisoned = false;
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExpertShape;
+    use storage::Buffer;
+
+    #[test]
+    #[ignore = "requires an SM80+ GPU"]
+    fn greedy_rejects_nonfinite_and_breaks_ties_by_token() -> Result<()> {
+        let shape = ExpertShape {
+            experts: 1,
+            top: 1,
+            hidden: 256,
+            intermediate: 256,
+        };
+        let rank = Rank::new(0, shape.partition(1, 1, 0)?, None)?;
+        let work = Buffer::zeros(&rank, OUTPUT_WORDS)?;
+        for n in [1, 31, 257, 2048, 65537, 248320] {
+            let mut host = vec![-3f32; n];
+            let mut gpu = Buffer::new(&rank, &host)?;
+            assert_eq!(argmax(&rank, &gpu, &work)?, Greedy { id: 0, logit: -3. });
+            let last = n - 1;
+            host[last] = 0.;
+            gpu.upload(&rank, &host)?;
+            assert_eq!(argmax(&rank, &gpu, &work)?.id, last as u32);
+            host[last / 3] = -0.;
+            gpu.upload(&rank, &host)?;
+            let got = argmax(&rank, &gpu, &work)?;
+            assert_eq!(got.id, (last / 3) as u32);
+            assert!(got.logit.is_sign_negative());
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                host[last] = bad;
+                gpu.upload(&rank, &host)?;
+                assert!(argmax(&rank, &gpu, &work).is_err());
+            }
+        }
+        Ok(())
     }
 }

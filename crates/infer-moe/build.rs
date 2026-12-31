@@ -28,6 +28,7 @@ fn main() {
                 "native/qwen/streams.cu",
                 "native/qwen/lookup.cu",
                 "native/qwen/blas.cu",
+                "native/qwen/greedy.cu",
                 "-o"
             ])
             .arg(out.join("librouted.a"))

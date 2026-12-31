@@ -57,6 +57,7 @@ pub struct TextLayout {
     table: Weight,
     vocab: usize,
     image: u32,
+    eos: u32,
 }
 fn natural(v: &Value) -> Result<u64> {
     match v {
@@ -157,7 +158,8 @@ impl TextLayout {
                 candle_core::bail!("invalid n-gram table range")
             }
         }
-        if index.eos as usize >= vocab || image as usize >= vocab {
+        let eos = u32::try_from(db.number("tokenizer.ggml.eos_token_id")?).map_err(Error::wrap)?;
+        if eos as usize >= vocab || index.eos as usize >= vocab || image as usize >= vocab {
             candle_core::bail!("invalid special token")
         }
         Ok(Self {
@@ -165,13 +167,15 @@ impl TextLayout {
             table,
             vocab,
             image,
+            eos,
         })
     }
     pub fn vocabulary(&self) -> usize {
         self.vocab
     }
+    /// The tokenizer stop ID can differ from the n-gram reset token.
     pub fn eos(&self) -> u32 {
-        self.index.eos
+        self.eos
     }
     /// Look up a single prefill chunk or decode token. Return the next history
     /// separately so the caller commits it only after a successful forward.

@@ -4,6 +4,7 @@ use std::ffi::c_void;
 pub(super) type Stream = *mut c_void;
 pub(super) type Handle = *mut c_void;
 unsafe extern "C" {
+    pub(super) fn infer_four_best(logits: u64, n: i32, scratch: u64, s: Stream) -> i32;
     pub(super) fn infer_four_attention(
         raw: u64,
         qnorm: u64,

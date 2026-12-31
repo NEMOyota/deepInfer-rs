@@ -15,6 +15,7 @@ macro_rules! scratch {
             pub bytes:Buffer<u8>,
             pub hidden:Buffer<f32>,
             pub logits:Buffer<f32>,
+            pub best:Buffer<u32>,
             dense:Dense,
             order:ReductionOrder,
             stream:Stream,
@@ -28,7 +29,7 @@ macro_rules! scratch {
                     id:Buffer::zeros(r,rows)?,pos:Buffer::zeros(r,1)?,
                     bytes:Buffer::zeros(r,rows*INPUT_BYTES)?,
                     hidden:Buffer::zeros(r,rows*8192)?,
-                    logits:Buffer::zeros(r,vocab)?,
+                    logits:Buffer::zeros(r,vocab)?,best:Buffer::zeros(r,OUTPUT_WORDS)?,
                     dense:Dense::new(r,order)?,order,
                     stream:r.stream.cu_stream().cast(),
                     $( $field:Buffer::zeros(r,rows*($width))?, )*

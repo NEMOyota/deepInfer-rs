@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 9 {
         candle_core::bail!(
-            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph|fixed|fixed-graph bench|logits REPEATS STEPS CHUNK GGUF..."
+            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph|fixed|fixed-graph bench|logits|greedy REPEATS STEPS CHUNK GGUF..."
         )
     }
     let dir = Path::new(&args[1]);
@@ -48,9 +48,10 @@ fn main() -> Result<()> {
         "logits" => true,
         #[cfg(feature = "snapshots")]
         "snapshots" if !graph => true,
-        "bench" => false,
+        "bench" | "greedy" => false,
         _ => candle_core::bail!("bad output mode"),
     };
+    let greedy = args[4] == "greedy";
     let repeats = parse(&args[5])?;
     let steps = parse(&args[6])?;
     let chunk = parse(&args[7])?;
@@ -93,7 +94,7 @@ fn main() -> Result<()> {
         log,
         "{}",
         json!({"gpus":count,"init_ms":init,"capture_ms":ms(t),"eos":model.eos(),
-        "order":format!("{order:?}"),"teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
+        "device_readout":greedy,"order":format!("{order:?}"),"teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
     )?;
     for r in 0..repeats {
         model.reset()?;
@@ -111,24 +112,38 @@ fn main() -> Result<()> {
         let t = Instant::now();
         for j in 0..steps {
             let tic = Instant::now();
-            let logits = if j == 0 {
-                let mut last = vec![];
-                for part in prompt.chunks(chunk) {
-                    last = model.forward(part)?;
-                }
-                last
+            let token = if j > 0 && !teacher.is_empty() {
+                teacher[j - 1]
             } else {
-                model.forward(&[teacher.get(j - 1).copied().unwrap_or(previous)])?
+                previous
             };
+            let ids = if j == 0 {
+                prompt.as_slice()
+            } else {
+                std::slice::from_ref(&token)
+            };
+            let mut logits = Vec::new();
             let mut top = 0;
-            let mut score = logits[0];
-            for (i, &x) in logits.iter().enumerate().skip(1) {
-                if x > score {
-                    score = x;
-                    top = i;
+            let mut score = 0.;
+            if greedy {
+                for part in ids.chunks(chunk) {
+                    let choice = model.greedy(part)?;
+                    top = choice.id;
+                    score = choice.logit;
+                }
+            } else {
+                for part in ids.chunks(chunk) {
+                    logits = model.forward(part)?;
+                }
+                score = logits[0];
+                for (i, &x) in logits.iter().enumerate().skip(1) {
+                    if x > score {
+                        score = x;
+                        top = i as u32;
+                    }
                 }
             }
-            previous = top as u32;
+            previous = top;
             let dt = ms(tic);
             rows.push((top, score, dt));
             if let Some(f) = stream.as_mut() {
