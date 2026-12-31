@@ -15,6 +15,7 @@ unsafe extern "C" {
         offset: u64,
         m: i32,
         s: Stream,
+        short_scores: u64,
     ) -> i32;
     pub(super) fn infer_four_handle(
         handle: *mut Handle,

@@ -6,6 +6,8 @@ use crate::qwen4::{HIDDEN, History, INPUT_BYTES, LAYERS, MAX_CHUNK, MAX_CONTEXT,
 use layer::{Head, Input, Layer, Scratch};
 use std::ops::Range;
 use storage::Loader;
+#[cfg(test)]
+mod attn_test;
 mod ffi;
 mod layer;
 mod storage;

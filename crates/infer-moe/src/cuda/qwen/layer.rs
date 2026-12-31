@@ -16,6 +16,7 @@ macro_rules! scratch {
             pub hidden:Buffer<f32>,
             pub logits:Buffer<f32>,
             pub best:Buffer<u32>,
+            short_scores:Buffer<f32>,
             dense:Dense,
             order:ReductionOrder,
             stream:Stream,
@@ -30,6 +31,8 @@ macro_rules! scratch {
                     bytes:Buffer::zeros(r,rows*INPUT_BYTES)?,
                     hidden:Buffer::zeros(r,rows*8192)?,
                     logits:Buffer::zeros(r,vocab)?,best:Buffer::zeros(r,OUTPUT_WORDS)?,
+                    // Reused across layers, bounded independently of the prefill chunk size.
+                    short_scores:Buffer::zeros(r,rows.min(4)*16*MAX_CONTEXT)?,
                     dense:Dense::new(r,order)?,order,
                     stream:r.stream.cu_stream().cast(),
                     $( $field:Buffer::zeros(r,rows*($width))?, )*
@@ -262,6 +265,7 @@ impl Attention {
                 a.qkv.product(&b.mix, &b.qkv, m, b.order, s)?;
                 // SAFETY: the session checks pos + m <= 2048 before staging
                 // the position. The current prefix fits both KV arrays.
+                // Only m <= 4 touches the [min(rows,4),16,2048] score buffer.
                 check(unsafe {
                     infer_four_attention(
                         b.qkv.ptr(),
@@ -273,6 +277,7 @@ impl Attention {
                         b.pos.ptr(),
                         m as _,
                         s,
+                        b.short_scores.ptr(),
                     )
                 })
             }
