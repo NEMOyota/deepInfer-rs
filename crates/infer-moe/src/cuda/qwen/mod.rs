@@ -12,6 +12,7 @@ mod ffi;
 mod layer;
 mod link;
 mod storage;
+mod uploads;
 
 // One (id, score) pair per CUDA block and one for the final reduction.
 const OUTPUT_WORDS: usize = 2 * (256 + 1);
@@ -150,9 +151,12 @@ pub struct Session<'r> {
     history: History,
     cursor: usize,
     max_chunk: usize,
+    chunk_limit: usize,
     poisoned: bool,
     stages: Vec<Stage<'r>>,
     links: Vec<link::Link>,
+    // Declared after stages so all streams drain before the host storage is released.
+    uploads: Option<uploads::Uploads>,
 }
 impl<'r> Session<'r> {
     /// Supply independent ranks with complete local experts. Each stage
@@ -196,6 +200,8 @@ impl<'r> Session<'r> {
             poisoned: false,
             stages,
             links: Vec::new(),
+            chunk_limit: max_chunk,
+            uploads: None,
         })
     }
     /// Queue transfers between neighboring stages with cross-device
@@ -210,6 +216,25 @@ impl<'r> Session<'r> {
             .windows(2)
             .map(|ab| link::Link::new(ab[0].rank, ab[1].rank, self.max_chunk))
             .collect::<Result<_>>()?;
+        Ok(())
+    }
+
+    /// Limit prompt chunks without changing the allocated buffers or graphs.
+    /// Only valid before the first token or after a reset.
+    pub fn set_chunk_limit(&mut self, n: usize) -> Result<()> {
+        if self.poisoned || self.cursor != 0 || n == 0 || n > self.max_chunk {
+            candle_core::bail!("expected a fresh session and a valid prompt chunk limit")
+        }
+        self.chunk_limit = n;
+        Ok(())
+    }
+
+    /// Pin inputs to enqueue an entire pipeline without pageable host copies.
+    pub fn enable_staged_inputs(&mut self) -> Result<()> {
+        if self.poisoned || self.cursor != 0 || self.links.is_empty() || self.uploads.is_some() {
+            candle_core::bail!("expected a fresh pipelined session")
+        }
+        self.uploads = Some(uploads::Uploads::new(self.stages[0].rank)?);
         Ok(())
     }
 
@@ -292,21 +317,31 @@ impl<'r> Session<'r> {
             candle_core::bail!("invalid sequence or decoder state")
         }
         // Resolve and validate the entire prompt before touching recurrent state.
-        let mut features = vec![0; INPUT_BYTES * ids.len()];
+        let limit = self.chunk_limit;
+        let mut owned = Vec::new();
+        let features = if let Some(pinned) = self.uploads.as_mut() {
+            pinned.prepare(ids)?
+        } else {
+            owned.resize(ids.len() * INPUT_BYTES, 0);
+            owned.as_mut_slice()
+        };
         let mut next = self.history;
-        let parts = ids
-            .chunks(self.max_chunk)
-            .zip(features.chunks_mut(INPUT_BYTES * self.max_chunk));
-        for (part, bytes) in parts {
+        for (part, bytes) in ids
+            .chunks(limit)
+            .zip(features.chunks_mut(INPUT_BYTES * limit))
+        {
             next = self.layout.lookup(next, part, bytes)?;
         }
         self.poisoned = true;
-        let chunks = ids
-            .chunks(self.max_chunk)
-            .zip(features.chunks(INPUT_BYTES * self.max_chunk));
-        let last = chunks.len() - 1;
-        for (i, (part, bytes)) in chunks.enumerate() {
-            self.enqueue(part, bytes, self.cursor + i * self.max_chunk, i == last)?;
+        for (i, part) in ids.chunks(limit).enumerate() {
+            let offset = i * limit;
+            let end = offset + part.len();
+            let bytes = if owned.is_empty() {
+                &[]
+            } else {
+                &owned[INPUT_BYTES * offset..INPUT_BYTES * end]
+            };
+            self.enqueue(part, bytes, self.cursor + offset, end == ids.len())?;
         }
         let output = read(self.stages.last().expect("checked nonempty ranks"))?;
         // A dependency orders copies but does not propagate remote device
@@ -328,7 +363,15 @@ impl<'r> Session<'r> {
             let (prev, rest) = self.stages.split_at_mut(i);
             let stage = &mut rest[0];
             stage.enter()?;
-            stage.scratch.pos.upload(stage.rank, &[start as i32])?;
+            if let Some(pinned) = &self.uploads {
+                pinned.enqueue(stage, start, start - self.cursor, m)?;
+            } else {
+                stage.scratch.pos.upload(stage.rank, &[start as i32])?;
+                if i == 0 {
+                    stage.scratch.id.upload(stage.rank, ids)?;
+                    stage.scratch.bytes.upload(stage.rank, features)?;
+                }
+            }
             if let Some(src) = prev.last() {
                 if self.links.is_empty() {
                     let host = src.scratch.hidden.read(src.rank, m * 4 * HIDDEN)?;
@@ -337,9 +380,6 @@ impl<'r> Session<'r> {
                 } else {
                     self.links[i - 1].copy(&src.scratch.hidden, &mut stage.scratch.hidden, m)?;
                 }
-            } else {
-                stage.scratch.id.upload(stage.rank, ids)?;
-                stage.scratch.bytes.upload(stage.rank, features)?;
             }
             stage.forward(m, start, output)?;
         }

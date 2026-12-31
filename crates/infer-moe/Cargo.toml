@@ -34,3 +34,7 @@ required-features = ["text"]
 [[example]]
 name = "qwen4_chat"
 required-features = ["cuda","text"]
+
+[[example]]
+name = "qwen4_chunks"
+required-features = ["cuda"]
