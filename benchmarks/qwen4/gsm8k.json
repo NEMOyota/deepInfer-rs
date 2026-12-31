@@ -1,0 +1,18 @@
+{
+  "dataset": "openai/gsm8k",
+  "revision": "740312add88f781978c0658806c59bc2815b9866",
+  "split": "main/test",
+  "data_sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+  "prefix": "Solve the math problem below. Show your calculation briefly, and end with a new line containing #### followed by the numeric answer only.\n\n",
+  "chat_sha256": "b77450202623196ad01f1ada0b7f9f30eebd04792a32420e7217b1f556b7b20d",
+  "protocol": "zero-shot, Qwen4 effort off, no tools, greedy, single-turn, fresh recurrent state",
+  "main_score": "last nonempty line must match #### number, decimal number comparison, ignore commas. malformed or hit length=incorrect",
+  "n": 1319,
+  "limit": 512,
+  "context": 2048,
+  "min": 74,
+  "max": 239,
+  "sum": 148021,
+  "ids_sha256": "a941250ba3829fa4c123dd0f2865e93a6ab7e1702f8da4afce7631dc222cb245",
+  "answers_sha256": "0f174d8411140135ae94652db7a1be7d12a23e7515ec4480cc5548c2ff0b923d"
+}

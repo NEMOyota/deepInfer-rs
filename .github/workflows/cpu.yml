@@ -9,3 +9,5 @@ jobs:
       - run: cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: python3 scripts/check_scenarios.py
+      - run: cargo test --locked -p infer-moe --features text
+      - run: python3 -m unittest discover -s benchmarks/qwen4
