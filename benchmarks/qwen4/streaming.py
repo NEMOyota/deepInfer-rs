@@ -30,7 +30,7 @@ def pct(xs, p):
     return round(s[a] + (v - a) * (s[b] - s[a]), 4)
 
 
-def issue(port, model, rid, ids, n):
+def issue(port, model, rid, ids, n, ready=None):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
     try:
         body = json.dumps(
@@ -80,6 +80,9 @@ def issue(port, model, rid, ids, n):
             if out:
                 events.append([t - start, len(out)])
             tokens.extend(out)
+            if ready is not None and len(tokens) >= 3:
+                ready.set()
+                ready = None
         end = monotonic_ns()
         if (
             done != 1

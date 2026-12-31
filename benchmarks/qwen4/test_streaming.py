@@ -33,3 +33,18 @@ class TestStreaming(unittest.TestCase):
         self.assertIsNone(summary([a, b])["itl95"])
         self.assertEqual(summary([a, b])["itl_reqs"], 1)
         self.assertIsNone(summary([b])["tpot50"])
+
+
+class TestCompetition(unittest.TestCase):
+    def test_only_intervals_overlapping_prefill_are_counted(self):
+        from competition import observed
+
+        a = row(
+            0, [(3, 1), (5, 1), (8, 1), (10, 1), (70, 1), (72, 1), (80, 1), (190, 1)]
+        )
+        b = row(11, [(60, 1), (65, 1)])
+        stats = observed([a, b], 1)
+        self.assertEqual(stats["gaps50"], 1)
+        self.assertEqual(stats["active_samples"], 2)
+        self.assertEqual(stats["active_max"], 60)
+        self.assertEqual(stats["gt50"], 2)

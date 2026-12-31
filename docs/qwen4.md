@@ -189,3 +189,14 @@ python3 -m unittest discover -s benchmarks/qwen4
 ```
 
 `windows.jsonl` 保存逐请求的输出 ID、首尾时间戳、每个 SSE 事件的到达偏移和 token 数。吞吐按最早请求到最后一个响应结束的时长计算，TTFT 取首个包含 ID 的事件，TPOT 按首末 ID 事件的时间差除以输出间隔数。ITL 只统计所有 ID 分开到达的请求，`itl_reqs` 记录覆盖数。时延单位为毫秒，原始事件偏移为纳秒。图捕获数与图回放数按各级实际执行累计。
+
+## 已有会话遇到长输入
+
+```bash
+python3 benchmarks/qwen4/competition.py "$out/overlap" "$out/inputs/forced2040.ids" \
+  --cases 7+1 4+4 --rounds 3
+```
+
+`7+1` 等 7 条 64 token 输入的请求分别收到至少 3 个输出 ID，再发 1 条 1,536 token 的输入。`4+4` 在 4 条生成中请求之后同时发送长度为 512、768、1,024、1,536 的输入。原有会话各生成 128 个 token，新请求各生成 32 个。首轮预热独立标记。另有 `1+1` 和 `3+1` 的低并发对照。
+
+`pressure.jsonl` 同时保留全部请求。长输入干扰区间从第一个新请求发送到最后一个新请求收到首 ID 为止。只要已有会话的一个 ITL 区间与它有交集，就计入 `active95` 等指标，按整个间隔计时。另报受影响会话数 `affected50`、超过 50 或 100 ms 的间隔数和新请求的 TTFT。这是客户端可见区间，包含排队与网络时间。
