@@ -81,3 +81,27 @@ printf '128 128 check\n128 32 check\n128 128 warmup\n128 128 time\n' > /tmp/chun
 cargo run --release --locked -p infer-moe --features cuda --example qwen4_chunks -- \
   2 staged benchmarks/qwen4/p128.ids /tmp/chunks.txt "$WEIGHTS"/*.gguf
 ```
+
+## 多请求流水线和数据并行
+
+`Pipeline` 在同一个副本内共享权重和临时计算缓冲区。每个槽有自己的 KV、递归状态、卷积历史、词嵌入索引历史、上传区和结果区。每张卡用一个流串行处理本级计算，卡间通过事件和锁页内存交接。这样下一条请求可以在第一张卡开始计算，同时上一条请求在第二张卡继续执行。这个版本每次只算一条序列，吞吐提升来自不同请求在不同卡上重叠执行。
+
+`submit` 返回带有副本、槽号和代次的票据。可以先提交其他槽，再调用 `ready`、`wait` 或 `cancel`。一个槽最多有一次在途提交，过期票据不能读取后续请求的结果。取消会等待所有生产者完成，丢弃获选的 token，再在各自流中清除状态。GPU 出错时应重建该副本。每个槽在每张卡上可各捕获一份单步图。
+
+`qwen4_lanes` 对同一列表循环移位生成请求，后续输入遵循冻结的 token 历史，同时记录模型实际选出的 token 和最高分。在仓库根目录运行以下对照，计划每行依次为标签、并发、输入长度、输出长度和请求数。两个副本各占相邻两卡，先准备完各自的请求，再从同一起点计时，等最慢的副本完成后结算。预热与测速分行记录。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+out=$(mktemp -d)
+python3 benchmarks/qwen4/full.py --prepare "$out/inputs"
+printf 'warm 8 128 16 8\ntest 4 128 128 8\ntest 8 128 128 8\n' > "$out/plan"
+for copies in 1 2; do
+  cargo run --release --locked -p infer-moe --features cuda --example qwen4_lanes -- \
+    4 8 256 "$out/inputs/forced2040.ids" "$out/plan" --replicas "$copies" "$WEIGHTS"/*.gguf \
+    > "$out/$copies.jsonl"
+done
+cargo run --release --locked -p infer-moe --features snapshots --example qwen4_isolation -- \
+  "$out/inputs/forced2040.ids" 4 graph "$WEIGHTS"/*.gguf
+```
+
+`qwen4_isolation` 独立校验串行参考和多槽流水线的全部 logits，包括交错提交、倒序回收、在途取消、复用、越界输入和带未完成请求退出。将 `graph` 换成 `eager` 可检查非图路径。

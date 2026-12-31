@@ -9,7 +9,10 @@ pub(super) struct Uploads {
     features: PinnedHostSlice<u8>,
     positions: PinnedHostSlice<i32>,
 }
-fn pin<T: DeviceRepr + ValidAsZeroBits>(rank: &Rank, len: usize) -> Result<PinnedHostSlice<T>> {
+pub(super) fn pin<T: DeviceRepr + ValidAsZeroBits>(
+    rank: &Rank,
+    len: usize,
+) -> Result<PinnedHostSlice<T>> {
     // SAFETY: initialize the complete allocation before creating slices.
     let mut buf: PinnedHostSlice<T> = unsafe {
         rank.stream
@@ -130,7 +133,7 @@ mod tests {
             input: None,
             head: None,
             layers: vec![],
-            graph: None,
+            graphs: Vec::new(),
             scratch: Scratch::new(&b, 3, 64, ReductionOrder::Fixed)?,
         };
         for (start, n) in [(0, 3), (17, 1), (31, 2), (MAX_CONTEXT - 1, 1)] {

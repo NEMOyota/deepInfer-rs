@@ -1,4 +1,5 @@
 use super::super::route::infer_six_run;
+use super::states::Bank;
 use super::{ffi::*, storage::*, *};
 use crate::qwen4::{INPUT_BYTES, MAX_CONTEXT};
 use candle_core::quantized::GgmlDType;
@@ -140,10 +141,10 @@ struct Lookup {
     wq: Buffer<f32>,
     wc: Buffer<f32>,
     conv: Buffer<f16>,
-    tail: Buffer<f32>,
+    tail: Bank<f32>,
 }
 impl Lookup {
-    fn load(l: &mut Loader<'_>) -> Result<Self> {
+    fn load(l: &mut Loader<'_>, slots: usize) -> Result<Self> {
         Ok(Self {
             kv: l.dense(
                 &[
@@ -156,10 +157,10 @@ impl Lookup {
             wq: l.float("ple_norm_query.weight", &[8192])?,
             wc: l.float("ple_norm_conv.weight", &[8192])?,
             conv: l.half("ple_conv1d.weight", &[8192, 4])?,
-            tail: Buffer::zeros(l.rank, 9 * 8192)?,
+            tail: Bank::new(l.rank, 9 * 8192, slots)?,
         })
     }
-    fn run(&mut self, b: &mut Scratch, m: usize) -> Result<()> {
+    fn run(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
         // SAFETY: every row has 16 groups of 128 Q8 values. The projection
         // returns four key vectors and one value vector, each of length 2048.
         unsafe {
@@ -178,7 +179,7 @@ impl Lookup {
                 self.wc.ptr(),
                 self.conv.ptr(),
                 b.filtered.ptr(),
-                self.tail.ptr(),
+                self.tail.ptr(slot),
                 m as _,
                 b.stream,
             ))
@@ -192,21 +193,21 @@ struct Delta {
     bias: Buffer<f32>,
     a: Buffer<f32>,
     norm: Buffer<f32>,
-    tail: Buffer<f16>,
-    state: Buffer<f32>,
+    tail: Bank<f16>,
+    state: Bank<f32>,
 }
 struct Causal {
     qkv: Matrix,
     q: Buffer<f32>,
     k: Buffer<f32>,
-    cache: Buffer<f16>,
+    cache: Bank<f16>,
 }
 enum Attention {
     Delta(Box<Delta>),
     Causal(Box<Causal>),
 }
 impl Attention {
-    fn load(l: &mut Loader<'_>, i: usize) -> Result<Self> {
+    fn load(l: &mut Loader<'_>, i: usize, slots: usize) -> Result<Self> {
         if i % 4 == 3 {
             Ok(Self::Causal(Box::new(Causal {
                 qkv: l.stack(
@@ -219,7 +220,7 @@ impl Attention {
                 )?,
                 q: l.float("attn_q_norm.weight", &[256])?,
                 k: l.float("attn_k_norm.weight", &[256])?,
-                cache: Buffer::zeros(l.rank, MAX_CONTEXT * 2 * 512)?,
+                cache: Bank::new(l.rank, MAX_CONTEXT * 2 * 512, slots)?,
             })))
         } else {
             Ok(Self::Delta(Box::new(Delta {
@@ -229,12 +230,12 @@ impl Attention {
                 bias: l.float("ssm_dt.bias", &[32])?,
                 a: l.float("ssm_a", &[32])?,
                 norm: l.float("ssm_norm.weight", &[128])?,
-                tail: Buffer::zeros(l.rank, 3 * 8192)?,
-                state: Buffer::zeros(l.rank, 32 * 128 * 128)?,
+                tail: Bank::new(l.rank, 3 * 8192, slots)?,
+                state: Bank::new(l.rank, 32 * 128 * 128, slots)?,
             })))
         }
     }
-    fn forward(&mut self, b: &mut Scratch, m: usize) -> Result<()> {
+    fn forward(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
         let s = b.stream;
         match self {
             Self::Delta(d) => {
@@ -250,8 +251,8 @@ impl Attention {
                         d.bias.ptr(),
                         d.a.ptr(),
                         d.norm.ptr(),
-                        d.tail.ptr(),
-                        d.state.ptr(),
+                        d.tail.ptr(slot),
+                        d.state.ptr(slot),
                         b.filtered.ptr(),
                         b.gb.ptr(),
                         b.core.ptr(),
@@ -272,7 +273,7 @@ impl Attention {
                         a.q.ptr(),
                         a.k.ptr(),
                         b.core.ptr(),
-                        a.cache.ptr(),
+                        a.cache.ptr(slot),
                         b.attended.ptr(),
                         b.pos.ptr(),
                         m as _,
@@ -283,10 +284,10 @@ impl Attention {
             }
         }
     }
-    fn reset(&mut self, r: &Rank) -> Result<()> {
+    fn reset(&mut self, r: &Rank, slot: usize) -> Result<()> {
         if let Self::Delta(d) = self {
-            d.tail.clear(r)?;
-            d.state.clear(r)?;
+            d.tail.clear(r, slot)?;
+            d.state.clear(r, slot)?;
         }
         // The causal path overwrites all visible positions before reading.
         Ok(())
@@ -327,6 +328,7 @@ impl<'r> Layer<'r> {
         db: &Checkpoint,
         i: usize,
         staging: &mut staging::Staging,
+        slots: usize,
     ) -> Result<Self> {
         let mut l = Loader {
             staging,
@@ -342,9 +344,9 @@ impl<'r> Layer<'r> {
         Ok(Self {
             #[cfg(feature = "snapshots")]
             number: i,
-            lookup: (i == 1).then(|| Lookup::load(&mut l)).transpose()?,
+            lookup: (i == 1).then(|| Lookup::load(&mut l, slots)).transpose()?,
             input: Mix::load(&mut l, "hc_attn", true)?,
-            attention: Attention::load(&mut l, i)?,
+            attention: Attention::load(&mut l, i, slots)?,
             projection: l.matrix(proj, 2048, 4096)?,
             post: Mix::load(&mut l, "hc_ffn", true)?,
             router: l.dense(
@@ -362,21 +364,21 @@ impl<'r> Layer<'r> {
             down: l.matrix("ffn_down_shexp.weight", 2048, 512)?,
         })
     }
-    pub(super) fn reset(&mut self, r: &Rank) -> Result<()> {
-        self.attention.reset(r)?;
+    pub(super) fn reset(&mut self, r: &Rank, slot: usize) -> Result<()> {
+        self.attention.reset(r, slot)?;
         if let Some(t) = self.lookup.as_mut() {
-            t.tail.clear(r)?;
+            t.tail.clear(r, slot)?;
         }
         Ok(())
     }
-    pub(super) fn forward(&mut self, b: &mut Scratch, m: usize) -> Result<()> {
+    pub(super) fn forward(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
         if let Some(t) = self.lookup.as_mut() {
-            t.run(b, m)?;
+            t.run(b, m, slot)?;
         }
         let s = b.stream;
         self.input.prepare(b, m)?;
         snapshot!(self,b,m,"input.f32"=>hidden:8192,"amix.f16"=>mix:2048);
-        self.attention.forward(b, m)?;
+        self.attention.forward(b, m, slot)?;
         self.projection
             .product(&b.attended, &b.output, m, b.order, s)?;
         // SAFETY: no routed branch for attention. Coefficients were

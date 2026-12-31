@@ -1,6 +1,6 @@
-//! One text sequence with contiguous layer partitions. Captured and eager
-//! execution use the same per-stage buffers and never share state across
-//! sessions. This backend stops before sparse index selection becomes necessary.
+//! Text inference with contiguous layer partitions. Session runs one
+//! sequence at a time. Pipeline shares weights and scratch across slots,
+//! keeping their recurrent history and KV state separate.
 use super::*;
 use crate::qwen4::{HIDDEN, History, INPUT_BYTES, LAYERS, MAX_CHUNK, MAX_CONTEXT, TextLayout};
 use layer::{Head, Input, Layer, Scratch};
@@ -11,7 +11,10 @@ mod attn_test;
 mod ffi;
 mod layer;
 mod link;
+mod pipeline;
+mod states;
 mod storage;
+pub use pipeline::{Pipeline, Ticket};
 mod uploads;
 
 // One (id, score) pair per CUDA block and one for the final reduction.
@@ -21,11 +24,11 @@ pub struct Greedy {
     pub id: u32,
     pub logit: f32,
 }
-fn argmax(
+fn reduce_scores(
     rank: &Rank,
     logits: &storage::Buffer<f32>,
     work: &storage::Buffer<u32>,
-) -> Result<Greedy> {
+) -> Result<()> {
     let n = logits.len();
     if n == 0 || n > i32::MAX as usize - 65536 || work.len() < OUTPUT_WORDS {
         candle_core::bail!("bad vocabulary or greedy reduction storage")
@@ -39,7 +42,18 @@ fn argmax(
             rank.stream.cu_stream().cast(),
         )
     })?;
+    Ok(())
+}
+fn argmax(
+    rank: &Rank,
+    logits: &storage::Buffer<f32>,
+    work: &storage::Buffer<u32>,
+) -> Result<Greedy> {
+    reduce_scores(rank, logits, work)?;
     let words = work.read(rank, 2)?;
+    choice(&words, logits.len())
+}
+fn choice(words: &[u32], n: usize) -> Result<Greedy> {
     let best = Greedy {
         id: words[0],
         logit: f32::from_bits(words[1]),
@@ -63,7 +77,7 @@ pub enum ReductionOrder {
 }
 
 struct Stage<'r> {
-    graph: Option<CudaGraph>,
+    graphs: Vec<CudaGraph>,
     rank: &'r Rank,
     input: Option<Input>,
     layers: Vec<Layer<'r>>,
@@ -78,6 +92,7 @@ impl<'r> Stage<'r> {
         max_chunk: usize,
         vocab: usize,
         order: ReductionOrder,
+        slots: usize,
     ) -> Result<Self> {
         let mut staging = staging::Staging::new(r)?;
         let mut l = Loader {
@@ -90,13 +105,13 @@ impl<'r> Stage<'r> {
         let end = range.end == LAYERS;
         let input = start.then(|| Input::load(&mut l, vocab)).transpose()?;
         let layers = range
-            .map(|i| Layer::load(r, db, i, l.staging))
+            .map(|i| Layer::load(r, db, i, l.staging, slots))
             .collect::<Result<Vec<_>>>()?;
         let head = end.then(|| Head::load(&mut l, vocab)).transpose()?;
         let scratch = Scratch::new(r, max_chunk, vocab, order)?;
         r.synchronize()?;
         Ok(Self {
-            graph: None,
+            graphs: Vec::new(),
             rank: r,
             input,
             layers,
@@ -111,30 +126,30 @@ impl<'r> Stage<'r> {
             .bind_to_thread()
             .map_err(Error::wrap)
     }
-    fn submit(&mut self, m: usize, output: bool) -> Result<()> {
+    fn submit(&mut self, m: usize, output: bool, slot: usize) -> Result<()> {
         let b = &mut self.scratch;
         if let Some(embedding) = &self.input {
             embedding.run(b, m)?;
         }
         for layer in &mut self.layers {
-            layer.forward(b, m)?;
+            layer.forward(b, m, slot)?;
         }
         if output && let Some(head) = &self.head {
             head.run(b, m)?;
         }
         Ok(())
     }
-    fn forward(&mut self, m: usize, _start: usize, output: bool) -> Result<()> {
+    fn forward(&mut self, m: usize, _start: usize, output: bool, slot: usize) -> Result<()> {
         #[cfg(feature = "snapshots")]
         if let Some((_, pos)) = &mut self.scratch.snapshot {
             *pos = _start;
         }
         if m == 1
-            && let Some(graph) = &self.graph
+            && let Some(graph) = self.graphs.get(slot)
         {
             graph.launch().map_err(Error::wrap)?;
         } else {
-            self.submit(m, output)?;
+            self.submit(m, output, slot)?;
         }
         Ok(())
     }
@@ -144,6 +159,38 @@ impl Drop for Stage<'_> {
         let _ = self.enter();
         let _ = self.rank.synchronize();
     }
+}
+
+fn load_stages<'r>(
+    db: &Checkpoint,
+    ranks: &'r [Rank],
+    max_chunk: usize,
+    order: ReductionOrder,
+    slots: usize,
+) -> Result<(TextLayout, Vec<Stage<'r>>)> {
+    let layout = TextLayout::open(db)?;
+    if ranks.is_empty() || ranks.len() > LAYERS / 2 || !(1..=MAX_CHUNK).contains(&max_chunk) {
+        candle_core::bail!("invalid layer partition or chunk limit")
+    }
+    let full = db.shape()?.partition(1, 1, 0)?;
+    let mut stages = vec![];
+    for (i, r) in ranks.iter().enumerate() {
+        if r.part != full {
+            candle_core::bail!("this layer split needs full local experts")
+        }
+        let range = i * LAYERS / ranks.len()..(i + 1) * LAYERS / ranks.len();
+        r.stream.context().bind_to_thread().map_err(Error::wrap)?;
+        stages.push(Stage::load(
+            r,
+            db,
+            range,
+            max_chunk,
+            layout.vocabulary(),
+            order,
+            slots,
+        )?);
+    }
+    Ok((layout, stages))
 }
 
 pub struct Session<'r> {
@@ -171,27 +218,7 @@ impl<'r> Session<'r> {
         max_chunk: usize,
         order: ReductionOrder,
     ) -> Result<Self> {
-        let layout = TextLayout::open(db)?;
-        if ranks.is_empty() || ranks.len() > LAYERS / 2 || !(1..=MAX_CHUNK).contains(&max_chunk) {
-            candle_core::bail!("invalid layer partition or chunk limit")
-        }
-        let full = db.shape()?.partition(1, 1, 0)?;
-        let mut stages = vec![];
-        for (i, r) in ranks.iter().enumerate() {
-            if r.part != full {
-                candle_core::bail!("this layer split needs full local experts")
-            }
-            let range = i * LAYERS / ranks.len()..(i + 1) * LAYERS / ranks.len();
-            r.stream.context().bind_to_thread().map_err(Error::wrap)?;
-            stages.push(Stage::load(
-                r,
-                db,
-                range,
-                max_chunk,
-                layout.vocabulary(),
-                order,
-            )?);
-        }
+        let (layout, stages) = load_stages(db, ranks, max_chunk, order, 1)?;
         Ok(Self {
             layout,
             history: History::default(),
@@ -242,7 +269,7 @@ impl<'r> Session<'r> {
     /// Enabling snapshots synchronizes GPU work at each layer boundary.
     #[cfg(feature = "snapshots")]
     pub fn enable_snapshots(&mut self, root: &std::path::Path) -> Result<()> {
-        if self.cursor != 0 || self.stages.iter().any(|s| s.graph.is_some()) {
+        if self.cursor != 0 || self.stages.iter().any(|s| !s.graphs.is_empty()) {
             candle_core::bail!("a snapshot run requires a fresh eager session")
         }
         std::fs::create_dir(root)?;
@@ -262,7 +289,7 @@ impl<'r> Session<'r> {
         for stage in &mut self.stages {
             stage.enter()?;
             for layer in &mut stage.layers {
-                layer.reset(stage.rank)?;
+                layer.reset(stage.rank, 0)?;
             }
             stage.rank.synchronize()?;
         }
@@ -274,7 +301,7 @@ impl<'r> Session<'r> {
     /// Run one eager token, capture the identical enqueue path, then clear
     /// recurrent state. Only available at the beginning of a sequence.
     pub fn capture_decode(&mut self, seed: u32) -> Result<()> {
-        if self.cursor != 0 || self.stages.iter().any(|s| s.graph.is_some()) {
+        if self.cursor != 0 || self.stages.iter().any(|s| !s.graphs.is_empty()) {
             candle_core::bail!("capture requires a new session")
         }
         #[cfg(feature = "snapshots")]
@@ -286,10 +313,10 @@ impl<'r> Session<'r> {
         let mut graphs = Vec::new();
         for stage in &mut self.stages {
             stage.enter()?;
-            graphs.push(stage.rank.capture(|| stage.submit(1, true))?);
+            graphs.push(stage.rank.capture(|| stage.submit(1, true, 0))?);
         }
         for (stage, graph) in self.stages.iter_mut().zip(graphs) {
-            stage.graph = Some(graph);
+            stage.graphs.push(graph);
         }
         self.reset()
     }
@@ -341,7 +368,19 @@ impl<'r> Session<'r> {
             } else {
                 &owned[INPUT_BYTES * offset..INPUT_BYTES * end]
             };
-            self.enqueue(part, bytes, self.cursor + offset, end == ids.len())?;
+            enqueue(
+                &mut self.stages,
+                &mut self.links,
+                Chunk {
+                    ids: part,
+                    features: bytes,
+                    staged: self.uploads.as_ref(),
+                    cursor: self.cursor,
+                    start: self.cursor + offset,
+                    slot: 0,
+                    output: end == ids.len(),
+                },
+            )?;
         }
         let output = read(self.stages.last().expect("checked nonempty ranks"))?;
         // A dependency orders copies but does not propagate remote device
@@ -356,35 +395,52 @@ impl<'r> Session<'r> {
         self.poisoned = false;
         Ok(output)
     }
-
-    fn enqueue(&mut self, ids: &[u32], features: &[u8], start: usize, output: bool) -> Result<()> {
-        let m = ids.len();
-        for i in 0..self.stages.len() {
-            let (prev, rest) = self.stages.split_at_mut(i);
-            let stage = &mut rest[0];
-            stage.enter()?;
-            if let Some(pinned) = &self.uploads {
-                pinned.enqueue(stage, start, start - self.cursor, m)?;
-            } else {
-                stage.scratch.pos.upload(stage.rank, &[start as i32])?;
-                if i == 0 {
-                    stage.scratch.id.upload(stage.rank, ids)?;
-                    stage.scratch.bytes.upload(stage.rank, features)?;
-                }
+}
+struct Chunk<'a> {
+    ids: &'a [u32],
+    features: &'a [u8],
+    staged: Option<&'a uploads::Uploads>,
+    cursor: usize,
+    start: usize,
+    slot: usize,
+    output: bool,
+}
+fn enqueue(stages: &mut [Stage<'_>], links: &mut [link::Link], chunk: Chunk<'_>) -> Result<()> {
+    let Chunk {
+        ids,
+        features,
+        staged,
+        cursor,
+        start,
+        slot,
+        output,
+    } = chunk;
+    let m = ids.len();
+    for i in 0..stages.len() {
+        let (prev, rest) = stages.split_at_mut(i);
+        let stage = &mut rest[0];
+        stage.enter()?;
+        if let Some(pinned) = staged {
+            pinned.enqueue(stage, start, start - cursor, m)?;
+        } else {
+            stage.scratch.pos.upload(stage.rank, &[start as i32])?;
+            if i == 0 {
+                stage.scratch.id.upload(stage.rank, ids)?;
+                stage.scratch.bytes.upload(stage.rank, features)?;
             }
-            if let Some(src) = prev.last() {
-                if self.links.is_empty() {
-                    let host = src.scratch.hidden.read(src.rank, m * 4 * HIDDEN)?;
-                    stage.enter()?;
-                    stage.scratch.hidden.upload(stage.rank, &host)?;
-                } else {
-                    self.links[i - 1].copy(&src.scratch.hidden, &mut stage.scratch.hidden, m)?;
-                }
-            }
-            stage.forward(m, start, output)?;
         }
-        Ok(())
+        if let Some(src) = prev.last() {
+            if links.is_empty() {
+                let host = src.scratch.hidden.read(src.rank, m * 4 * HIDDEN)?;
+                stage.enter()?;
+                stage.scratch.hidden.upload(stage.rank, &host)?;
+            } else {
+                links[i - 1].copy(&src.scratch.hidden, &mut stage.scratch.hidden, m)?;
+            }
+        }
+        stage.forward(m, start, output, slot)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

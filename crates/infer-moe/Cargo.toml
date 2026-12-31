@@ -38,3 +38,11 @@ required-features = ["cuda","text"]
 [[example]]
 name = "qwen4_chunks"
 required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_isolation"
+required-features = ["snapshots"]
+
+[[example]]
+name = "qwen4_lanes"
+required-features = ["cuda"]

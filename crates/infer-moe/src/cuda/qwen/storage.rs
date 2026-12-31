@@ -34,9 +34,6 @@ impl<T: DeviceRepr + ValidAsZeroBits> Buffer<T> {
     pub(super) fn ptr(&self) -> u64 {
         self.ptr
     }
-    pub(super) fn clear(&mut self, r: &Rank) -> Result<()> {
-        r.stream.memset_zeros(&mut self.mem).map_err(Error::wrap)
-    }
     pub(super) fn upload(&mut self, r: &Rank, data: &[T]) -> Result<()> {
         if data.len() > self.len() {
             candle_core::bail!("input exceeds allocation")
