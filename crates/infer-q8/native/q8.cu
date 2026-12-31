@@ -362,15 +362,67 @@ extern "C" const char* infer_q8_project(uint64_t weights, uint64_t x, uint64_t d
   return status();
 }
 
-// Keep the reduction order of small_mm for every prompt tile. The ordinary
-// prefill kernels split K across one or four warps depending on the shape.
+namespace {
+// Keep the K partition count a property of the weight matrix. Changing
+// the row tile, column tile, or staging depth cannot reorder the sums.
+template <int Parts>
+void ordered_mm(const uint4* w, const half2* d, const uint4* x, half* y, int m, int n, int kt,
+                cudaStream_t stream) {
+  constexpr int threads = Parts * 32;
+  if (m <= 8) {
+    small_mm<1, Parts><<<n / 16, threads, 0, stream>>>(w, d, x, y, m, n, kt);
+    return;
+  }
+  if constexpr (Parts == 1 || Parts == 2) {
+    // The selector guarantees n % 64 == 0 and an even split of kt.
+    if (m > 16) {
+      if constexpr (Parts == 1) {
+        if ((m + 63) / 64 == 2 * ((m + 127) / 128)) {
+          prefill_mm<16, 4, 1, 4>
+              <<<dim3(n / 64, (m + 127) / 128), 128, 0, stream>>>(w, d, x, y, m, n, kt);
+          return;
+        }
+      }
+      prefill_mm<8, 4, Parts, 4 / Parts>
+          <<<dim3(n / 64, (m + 63) / 64), 128 * Parts, 0, stream>>>(w, d, x, y, m, n, kt);
+      return;
+    }
+  }
+  if constexpr (Parts == 4) {
+    if (m > 32) {
+      prefill_mm<8, 2, 4, 2><<<dim3(n / 32, (m + 63) / 64), 256, 0, stream>>>(w, d, x, y, m, n, kt);
+      return;
+    }
+  }
+  if constexpr (Parts == 32) {
+    small_mm<2, Parts><<<dim3(n / 16, (m + 15) / 16), threads, 0, stream>>>(w, d, x, y, m, n, kt);
+  } else {
+    small_mm<4, Parts><<<dim3(n / 16, (m + 31) / 32), threads, 0, stream>>>(w, d, x, y, m, n, kt);
+  }
+}
+}  // namespace
+
 extern "C" const char* infer_q8_ordered(uint64_t weights, uint64_t x, uint64_t dst, int m, int n,
                                         int k, cudaStream_t stream) {
-  if (m <= 32) return infer_q8_linear(weights, x, dst, m, n, k, stream);
+  if (!x) return infer_q8_linear(weights, x, dst, m, n, k, stream);
   auto* w = reinterpret_cast<const uint4*>(weights);
-  auto* scales = reinterpret_cast<const half2*>(weights + size_t(n) * k);
-  small_mm<4><<<dim3(n / 16, (m + 31) / 32), 256, 0, stream>>>(
-      w, scales, reinterpret_cast<const uint4*>(x), reinterpret_cast<half*>(dst), m, n, k / 32);
+  auto* d = reinterpret_cast<const half2*>(weights + size_t(n) * k);
+  auto* src = reinterpret_cast<const uint4*>(x);
+  auto* out = reinterpret_cast<half*>(dst);
+  // Narrow outputs underfill the GPU. Wide projections supply enough
+  // column parallelism to favor reuse of the activation tile instead.
+  if (n <= 512 && k >= 4096)
+    ordered_mm<32>(w, d, src, out, m, n, k / 32, stream);
+  else if (n <= 128 && k >= 1024)
+    ordered_mm<16>(w, d, src, out, m, n, k / 32, stream);
+  else if (n >= 4096 && n % 64 == 0 && k <= 512)
+    ordered_mm<1>(w, d, src, out, m, n, k / 32, stream);
+  else if (n >= 4096 && n % 64 == 0 && k % 64 == 0)
+    ordered_mm<2>(w, d, src, out, m, n, k / 32, stream);
+  else if (n >= 1024 && n % 32 == 0 && k % 128 == 0)
+    ordered_mm<4>(w, d, src, out, m, n, k / 32, stream);
+  else
+    ordered_mm<8>(w, d, src, out, m, n, k / 32, stream);
   return status();
 }
 
