@@ -30,3 +30,7 @@ required-features = ["cuda"]
 [[example]]
 name = "qwen4_tokenize"
 required-features = ["text"]
+
+[[example]]
+name = "qwen4_chat"
+required-features = ["cuda","text"]
