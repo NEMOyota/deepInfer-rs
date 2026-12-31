@@ -41,19 +41,26 @@ __global__ void lookup(const float* kv, float* x, const float* wk, const float* 
     convolved[off + i] = value * vi * wc[branch * hidden + i];
   }
 }
-__global__ void dilated_add(const float* normalized, const half* w, float* x, const float* tail) {
+__global__ void dilated_add(const float* normalized, const half* w, float* x, const float* tail,
+                            const int2* rows) {
   const int row = blockIdx.y;
+  if (rows) tail += rows[row].x * 9 * 8192;
   const int ch = blockIdx.x * 256 + threadIdx.x;
   float a = 0;
 #pragma unroll
   for (int j = 0; j < 4; j++) {
-    int t = row + 3 * j - 9;
-    a += (t < 0 ? tail[(t + 9) * 8192 + ch] : normalized[t * 8192 + ch]) *
+    int t = (rows ? 0 : row) + 3 * j - 9;
+    a += (t < 0 ? tail[(t + 9) * 8192 + ch] : normalized[(rows ? row : t) * 8192 + ch]) *
          __half2float(w[ch * 4 + j]);
   }
   x[row * 8192 + ch] += silu(a);
 }
-__global__ void remember(float* tail, const float* x, int m) {
+__global__ void remember(float* tail, const float* x, int m, const int2* rows) {
+  if (rows) {
+    tail += rows[blockIdx.y].x * 9 * 8192;
+    x += blockIdx.y * 8192;
+    m = 1;
+  }
   int ch = blockIdx.x * 256 + threadIdx.x;
 #pragma unroll
   for (int j = 0; j < 9; j++) {
@@ -70,9 +77,9 @@ extern "C" int infer_four_dequant(const int8_t* blocks, half* out, int m, cudaSt
 }
 extern "C" int infer_four_lookup(const float* kv, float* x, const float* wk, const float* wq,
                                  const float* wc, const half* filter, float* normalized,
-                                 float* tail, int m, cudaStream_t s) {
+                                 float* tail, int m, cudaStream_t s, const int2* rows) {
   qwen::lookup<<<m * 4, 256, 0, s>>>(kv, x, wk, wq, wc, normalized);
-  qwen::dilated_add<<<dim3(32, m), 256, 0, s>>>(normalized, filter, x, tail);
-  qwen::remember<<<32, 256, 0, s>>>(tail, normalized, m);
+  qwen::dilated_add<<<dim3(32, m), 256, 0, s>>>(normalized, filter, x, tail, rows);
+  qwen::remember<<<dim3(32, rows ? m : 1), 256, 0, s>>>(tail, normalized, m, rows);
   return cudaGetLastError();
 }

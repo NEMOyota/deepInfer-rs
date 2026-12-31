@@ -17,6 +17,7 @@ struct Case {
     p: usize,
     o: usize,
     n: usize,
+    width: usize,
 }
 fn number(s: &str) -> Result<usize> {
     s.parse().map_err(Error::wrap)
@@ -24,12 +25,18 @@ fn number(s: &str) -> Result<usize> {
 impl Case {
     fn parse(line: &str, slots: usize, copies: usize) -> Result<Self> {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let &[label, c, p, o, n] = fields.as_slice() else {
-            candle_core::bail!("expected LABEL C PROMPT OUTPUT COUNT")
+        let (label, c, p, o, n, width) = match *fields.as_slice() {
+            [label, c, p, o, n] => (label, c, p, o, n, 1),
+            [label, c, p, o, n, width] => (label, c, p, o, n, number(width)?),
+            _ => candle_core::bail!("expected LABEL C PROMPT OUTPUT COUNT [DECODE_GROUP]"),
         };
         let (c, p, o, n) = (number(c)?, number(p)?, number(o)?, number(n)?);
         if !(1..=slots).contains(&c)
             || n < c
+            || width == 0
+            || width > 32
+            || (width > 1
+                && (!c.is_multiple_of(width * copies) || !n.is_multiple_of(width * copies)))
             || n > 4096
             || !(1..=MAX_CONTEXT).contains(&p)
             || !(1..=MAX_CONTEXT + 1 - p).contains(&o)
@@ -43,6 +50,7 @@ impl Case {
             p,
             o,
             n,
+            width,
         })
     }
     fn select(&self, replica: usize, dp: usize, window: usize) -> (usize, Vec<usize>) {
@@ -111,10 +119,13 @@ impl Plan {
         if split.stages().len() != count / dp {
             candle_core::bail!("layer counts must match GPUs per replica")
         }
-        let cases = source
+        let cases: Vec<Case> = source
             .lines()
             .map(|v| Case::parse(v, slots, dp))
             .collect::<Result<_>>()?;
+        if cases.iter().any(|x| x.width > chunk) {
+            candle_core::bail!("group size exceeds scratch geometry")
+        }
         Ok(Self {
             split,
             pp: count / dp,
@@ -138,6 +149,7 @@ struct Row {
 struct Window {
     rows: Vec<Row>,
     elapsed: u128,
+    decode_graphs: u64,
 }
 impl Window {
     fn new(plan: &Plan, req: &Case, items: Vec<usize>) -> Self {
@@ -154,7 +166,11 @@ impl Window {
                 choices: Vec::with_capacity(req.o),
             })
             .collect();
-        Self { rows, elapsed: 0 }
+        Self {
+            rows,
+            elapsed: 0,
+            decode_graphs: 0,
+        }
     }
     fn run(&mut self, model: &mut Pipeline<'_>, req: &Case, c: usize, t: Instant) -> Result<()> {
         if c == 0 {
@@ -167,22 +183,47 @@ impl Window {
             model.reset(j)?;
             pending.push_back((model.submit(j, &row.input[..req.p])?, j));
         }
-        while let Some((ticket, j)) = pending.pop_front() {
-            let slot = ticket.slot();
-            let token = model.wait(ticket)?;
-            let now = t.elapsed().as_nanos();
-            let row = &mut self.rows[j];
-            row.choices.push((token.id, token.logit));
-            row.done.push(now);
-            if row.done.len() < req.o {
-                let k = req.p + row.done.len() - 1;
-                pending.push_back((model.submit(slot, &row.input[k..k + 1])?, j));
-            } else if let Some(incoming) = self.rows.get_mut(next) {
-                incoming.admitted = now;
-                incoming.slot = slot;
-                model.reset(slot)?;
-                pending.push_back((model.submit(slot, &incoming.input[..req.p])?, next));
-                next += 1;
+        // Cohorts are only for offline fixed-length tests. All requests in
+        // a cohort reach the same step. No timer or padding fills a group.
+        let mut inputs = Vec::with_capacity(req.width);
+        let mut batch = Vec::with_capacity(req.width);
+        while !pending.is_empty() {
+            inputs.clear();
+            batch.clear();
+            for _ in 0..req.width {
+                let (ticket, j) = pending.pop_front().unwrap();
+                let slot = ticket.slot();
+                let token = model.wait(ticket)?;
+                let now = t.elapsed().as_nanos();
+                let row = &mut self.rows[j];
+                row.choices.push((token.id, token.logit));
+                row.done.push(now);
+                if row.done.len() < req.o {
+                    let k = req.p + row.done.len() - 1;
+                    inputs.push((slot, row.input[k]));
+                    batch.push(j);
+                } else if let Some(incoming) = self.rows.get_mut(next) {
+                    incoming.admitted = now;
+                    incoming.slot = slot;
+                    model.reset(slot)?;
+                    pending.push_back((model.submit(slot, &incoming.input[..req.p])?, next));
+                    next += 1;
+                }
+            }
+            if inputs.is_empty() {
+                continue;
+            }
+            assert_eq!(inputs.len(), req.width);
+            if req.width == 1 {
+                let (slot, id) = inputs[0];
+                let t = model.submit(slot, &[id])?;
+                self.decode_graphs += t.graph_launches();
+                pending.push_back((t, batch[0]));
+            } else {
+                for (t, &j) in model.submit_decode_group(&inputs)?.into_iter().zip(&batch) {
+                    self.decode_graphs += t.graph_launches();
+                    pending.push_back((t, j));
+                }
             }
         }
         self.elapsed = t.elapsed().as_nanos();
@@ -190,7 +231,7 @@ impl Window {
     }
 }
 enum Signal {
-    Loaded(usize),
+    Loaded(usize, usize),
     Prepared,
     Measured(Window),
 }
@@ -218,7 +259,18 @@ fn worker(
         Some(plan.ids[0]),
         &plan.split,
     )?;
-    tx.send(Ok(Signal::Loaded(model.graphs())))
+    let mut widths = plan
+        .cases
+        .iter()
+        .map(|r| r.width)
+        .filter(|&n| n > 1)
+        .collect::<Vec<_>>();
+    widths.sort_unstable();
+    widths.dedup();
+    if let Some(&max) = widths.last() {
+        model.enable_decode_groups(max, &widths, plan.ids[0])?;
+    }
+    tx.send(Ok(Signal::Loaded(model.graphs(), model.group_graphs())))
         .map_err(stopped)?;
     for (i, req) in plan.cases.iter().enumerate() {
         let (active, items) = req.select(r, plan.dp, i);
@@ -239,15 +291,17 @@ fn worker(
 
 fn measure(plan: &Plan, workers: Vec<Replica>, init: Instant) -> Result<()> {
     let mut graphs = 0;
+    let mut groups = 0;
     for (_, rx) in &workers {
-        let Signal::Loaded(n) = rx.recv().map_err(stopped)?? else {
+        let Signal::Loaded(n, g) = rx.recv().map_err(stopped)?? else {
             candle_core::bail!("missing startup receipt")
         };
         graphs += n;
+        groups += g;
     }
     println!(
         "{}",
-        json!({"layers":plan.split.stages().iter().map(|s|s.len()).collect::<Vec<_>>(),"gpus":plan.dp*plan.pp,"dp":plan.dp,"pp":plan.pp,"slots":plan.slots,"graphs":graphs,"chunk":plan.chunk,"load_ms":init.elapsed().as_secs_f64()*1000.})
+        json!({"layers":plan.split.stages().iter().map(|s|s.len()).collect::<Vec<_>>(),"gpus":plan.dp*plan.pp,"dp":plan.dp,"pp":plan.pp,"slots":plan.slots,"graphs":graphs,"group_graphs":groups,"chunk":plan.chunk,"load_ms":init.elapsed().as_secs_f64()*1000.})
     );
     let per = plan.slots / plan.dp;
     for (i, c) in plan.cases.iter().enumerate() {
@@ -261,6 +315,7 @@ fn measure(plan: &Plan, workers: Vec<Replica>, init: Instant) -> Result<()> {
             tx.send(begin).map_err(stopped)?;
         }
         let mut elapsed = 0;
+        let mut decode_graphs = 0;
         let mut duration = vec![];
         let mut rows = Vec::with_capacity(c.n);
         for (r, (_, rx)) in workers.iter().enumerate() {
@@ -268,6 +323,7 @@ fn measure(plan: &Plan, workers: Vec<Replica>, init: Instant) -> Result<()> {
                 candle_core::bail!("missing completion")
             };
             elapsed = elapsed.max(w.elapsed);
+            decode_graphs += w.decode_graphs;
             duration.push(w.elapsed);
             for row in &mut w.rows {
                 row.slot += r * per;
@@ -283,11 +339,14 @@ fn measure(plan: &Plan, workers: Vec<Replica>, init: Instant) -> Result<()> {
         {
             candle_core::bail!("incomplete window")
         }
+        if decode_graphs as usize != c.n / c.width * (c.o - 1) * plan.pp {
+            candle_core::bail!("decode replay count disagrees with submitted groups")
+        }
         let tokens = c.n * c.o;
         println!(
             "{}",
             json!({"window":i,"label":c.label,"n":c.n,"c":c.c,"prompt":c.p,"output":c.o,"ns":elapsed,
-            "replica_ns":duration,"tokens":tokens,"tok_s":tokens as f64*1e9/elapsed as f64})
+            "width":c.width,"decode_graphs":decode_graphs,"replica_ns":duration,"tokens":tokens,"tok_s":tokens as f64*1e9/elapsed as f64})
         );
         for v in rows {
             println!(
@@ -333,6 +392,15 @@ mod tests {
         assert_eq!(one.select(1, 2, 1), (1, vec![0, 1]));
         assert!(Case::parse("x 3 1 8 9", 8, 2).is_err());
         assert!(Case::parse("x 4 2048 2 4", 8, 2).is_err());
+        assert_eq!(Case::parse("x 8 128 2 16 4", 8, 2)?.width, 4);
+        for line in [
+            "x 1 128 2 4 2",
+            "x 8 128 4 8 8",
+            "x 8 128 4 12 4",
+            "x 8 64 4 8 0",
+        ] {
+            assert!(Case::parse(line, 8, 2).is_err());
+        }
         Ok(())
     }
 }

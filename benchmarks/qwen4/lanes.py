@@ -42,8 +42,10 @@ def analyze(paths):
             )
             require(len(layers) == pp and min(layers) > 0 and sum(layers) == 40, path)
             plan = []
+            grouped = set()
             for i, w in enumerate(stream):
                 c, n, p, o = (w[k] for k in ("c", "n", "prompt", "output"))
+                width = w.get("width", 1)
                 plan.append((w["label"], c, n, p, o))
                 loc = f"{path} window {i}"
                 require(
@@ -54,6 +56,19 @@ def analyze(paths):
                     and p + o <= 2049,
                     loc,
                 )
+                if "decode_graphs" in w or width != 1 or "group_graphs" in meta:
+                    require(
+                        isinstance(width, int)
+                        and 1 <= width <= min(size, meta["chunk"])
+                        and (
+                            width == 1
+                            or (c % (width * dp) == 0 and n % (width * dp) == 0)
+                        )
+                        and w.get("decode_graphs") == n // width * (o - 1) * pp,
+                        f"{loc} bad decode width or physical replay count",
+                    )
+                    if width > 1:
+                        grouped.add(width)
                 times = w["replica_ns"]
                 require(
                     len(times) == dp
@@ -128,6 +143,8 @@ def analyze(paths):
                     prompt=p,
                     output=o,
                     n=n,
+                    decode_width=width,
+                    stage_replays=w.get("decode_graphs"),
                     tok_s=w["tok_s"],
                 )
                 for metric, items in [("first", first), ("itl", inter), ("e2e", end)]:
@@ -140,6 +157,10 @@ def analyze(paths):
                 rows.append(row)
             require(
                 plan and (original is None or original == plan), f"{path} plan mismatch"
+            )
+            require(
+                meta.get("group_graphs", 0) == len(grouped) * meta["gpus"],
+                f"{path} group graph inventory mismatch",
             )
             original = plan
     require(rows, "no window data")

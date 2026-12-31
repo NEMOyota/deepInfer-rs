@@ -5,12 +5,13 @@ use super::*;
 use crate::qwen4::{
     HIDDEN, History, INPUT_BYTES, LAYERS, LayerSplit, MAX_CHUNK, MAX_CONTEXT, TextLayout,
 };
-use layer::{Head, Input, Layer, Scratch};
+use layer::{Head, Input, Layer, Scratch, Slots};
 use std::ops::Range;
 use storage::Loader;
 #[cfg(test)]
 mod attn_test;
 mod ffi;
+mod grouped;
 mod layer;
 mod link;
 mod pipeline;
@@ -31,17 +32,31 @@ fn reduce_scores(
     logits: &storage::Buffer<f32>,
     work: &storage::Buffer<u32>,
 ) -> Result<()> {
-    let n = logits.len();
-    if n == 0 || n > i32::MAX as usize - 65536 || work.len() < OUTPUT_WORDS {
+    reduce_rows(rank, logits, work, logits.len(), 1)
+}
+fn reduce_rows(
+    rank: &Rank,
+    logits: &storage::Buffer<f32>,
+    work: &storage::Buffer<u32>,
+    n: usize,
+    rows: usize,
+) -> Result<()> {
+    if n == 0
+        || n > i32::MAX as usize - 65536
+        || !(1..=32).contains(&rows)
+        || work.len() < OUTPUT_WORDS * rows
+        || logits.len() < n * rows
+    {
         candle_core::bail!("bad vocabulary or greedy reduction storage")
     }
-    // SAFETY: separate [n] input and 257 pairs. The read below drains this stream.
+    // SAFETY: each row has its own n inputs and 257 pairs of scratch.
     check(unsafe {
         ffi::infer_four_best(
             logits.ptr(),
             n as _,
             work.ptr(),
             rank.stream.cu_stream().cast(),
+            rows as _,
         )
     })?;
     Ok(())
@@ -80,6 +95,7 @@ pub enum ReductionOrder {
 
 struct Stage<'r> {
     graphs: Vec<CudaGraph>,
+    group: Option<grouped::GroupStage>,
     rank: &'r Rank,
     input: Option<Input>,
     layers: Vec<Layer<'r>>,
@@ -114,6 +130,7 @@ impl<'r> Stage<'r> {
         r.synchronize()?;
         Ok(Self {
             graphs: Vec::new(),
+            group: None,
             rank: r,
             input,
             layers,
@@ -129,15 +146,19 @@ impl<'r> Stage<'r> {
             .map_err(Error::wrap)
     }
     fn submit(&mut self, m: usize, output: bool, slot: usize) -> Result<()> {
+        self.layers_forward(m, Slots::Sequence(slot))?;
+        if output && let Some(head) = &self.head {
+            head.run(&mut self.scratch, m)?;
+        }
+        Ok(())
+    }
+    fn layers_forward(&mut self, m: usize, slot: Slots) -> Result<()> {
         let b = &mut self.scratch;
         if let Some(embedding) = &self.input {
             embedding.run(b, m)?;
         }
         for layer in &mut self.layers {
             layer.forward(b, m, slot)?;
-        }
-        if output && let Some(head) = &self.head {
-            head.run(b, m)?;
         }
         Ok(())
     }

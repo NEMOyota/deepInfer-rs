@@ -10,11 +10,18 @@ use infer_moe::{
     qwen4::{LayerSplit, MAX_CHUNK, MAX_CONTEXT},
 };
 use std::{env, fs};
+
+#[path = "isolation/grouped.rs"]
+mod grouped;
 fn main() -> Result<()> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let groups = args.first().is_some_and(|s| s == "--groups");
+    if groups {
+        args.remove(0);
+    }
     if args.len() < 4 {
         candle_core::bail!(
-            "qwen4_isolation INPUT_IDS GPUS eager|graph [--layers L1,L2,...] GGUF..."
+            "qwen4_isolation [--groups] INPUT_IDS GPUS eager|graph [--layers L1,L2,...] GGUF..."
         )
     }
     let ids = fs::read_to_string(&args[0])?
@@ -70,6 +77,10 @@ fn main() -> Result<()> {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
+    }
+    if groups {
+        let mut model = Pipeline::load_split(&db, &ranks, 176, prompts.len(), seed, &split)?;
+        return grouped::check(&mut model, &turns, &refs, count, seed);
     }
     let mut model = Pipeline::load_split(&db, &ranks, 176, 4, seed, &split)?;
     assert_eq!(model.graphs(), if seed.is_some() { count * 4 } else { 0 });

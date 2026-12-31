@@ -1,4 +1,4 @@
-// Single-sequence readout. Return the first maximum, preserving signed
+// Independent per-row readout. Return the first maximum, preserving signed
 // zero and rejecting any non-finite logit, even a losing one.
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -32,6 +32,8 @@ __device__ __forceinline__ void reduce(Winner v, Winner* output) {
   }
 }
 __global__ void first(const float* logits, int n, Winner* scratch) {
+  logits += size_t(blockIdx.y) * n;
+  scratch += blockIdx.y * (blocks + 1);
   Winner v = {~0u, -CUDART_INF_F};
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
     float x = logits[i];
@@ -39,11 +41,15 @@ __global__ void first(const float* logits, int n, Winner* scratch) {
   }
   reduce(v, scratch + 1 + blockIdx.x);
 }
-__global__ void last(Winner* scratch) { reduce(scratch[1 + threadIdx.x], scratch); }
+__global__ void last(Winner* scratch) {
+  scratch += blockIdx.x * (blocks + 1);
+  reduce(scratch[1 + threadIdx.x], scratch);
+}
 }  // namespace
-extern "C" int infer_four_best(const float* logits, int n, Winner* scratch, cudaStream_t s) {
+extern "C" int infer_four_best(const float* logits, int n, Winner* scratch, cudaStream_t s,
+                               int rows) {
   static_assert(sizeof(Winner) == 8 && blocks == 256);
-  first<<<blocks, 256, 0, s>>>(logits, n, scratch);
-  last<<<1, blocks, 0, s>>>(scratch);
+  first<<<dim3(blocks, rows), 256, 0, s>>>(logits, n, scratch);
+  last<<<rows, blocks, 0, s>>>(scratch);
   return cudaGetLastError();
 }

@@ -9,6 +9,8 @@ use candle_core::{
     quantized::{GgmlDType, gguf_file::Value},
 };
 
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) mod rows;
 mod split;
 mod tiles;
 pub use split::LayerSplit;

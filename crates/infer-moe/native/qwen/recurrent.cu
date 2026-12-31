@@ -4,16 +4,20 @@ namespace {
 constexpr int channels = 8192, projected = 12288;
 // Both head sets are in GGUF order. The V heads form two adjacent sets
 // of 16 heads, so V head h belongs to Q/K head h % 16.
-__global__ void filter(const half* qkvz, const float* weight, const half* tail, float* out) {
+__global__ void filter(const half* qkvz, const float* weight, const half* tail, float* out,
+                       const int2* rows) {
   int row = blockIdx.y;
+  // In a decode group each row continues its own sequence. In a prompt,
+  // later rows can instead read earlier rows of the same input.
+  if (rows) tail += rows[row].x * 3 * channels;
   int channel = blockIdx.x * 128 + threadIdx.x;
   const float4 w = reinterpret_cast<const float4*>(weight)[channel];
   float sum = 0;
 #pragma unroll
   for (int j = 0; j < 4; j++) {
-    int t = row + j - 3;
-    float x =
-        __half2float(t < 0 ? tail[(t + 3) * channels + channel] : qkvz[t * projected + channel]);
+    int t = (rows ? 0 : row) + j - 3;
+    float x = __half2float(t < 0 ? tail[(t + 3) * channels + channel]
+                                 : qkvz[(rows ? row : t) * projected + channel]);
     sum += x * (j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w);
   }
   float a = silu(sum);
@@ -22,7 +26,12 @@ __global__ void filter(const half* qkvz, const float* weight, const half* tail, 
   }
   out[row * channels + channel] = a;
 }
-__global__ void tail_update(half* tail, const half* qkvz, int m) {
+__global__ void tail_update(half* tail, const half* qkvz, int m, const int2* rows) {
+  if (rows) {
+    tail += rows[blockIdx.y].x * 3 * channels;
+    qkvz += blockIdx.y * projected;
+    m = 1;
+  }
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   // Old samples move to smaller offsets, so an in-order update is safe.
 #pragma unroll
@@ -56,7 +65,16 @@ __device__ __forceinline__ float column_dot(const float4 (&a)[2], const float4 (
 }
 
 __global__ void update(float4* __restrict__ state, const float* __restrict__ qkv,
-                       const float2* __restrict__ gb, float* __restrict__ out, int m) {
+                       const float2* __restrict__ gb, float* __restrict__ out, int m,
+                       const int2* rows) {
+  if (rows) {
+    const int row = blockIdx.y;
+    state += rows[row].x * (recurrent_heads * dim * dim / 4);
+    qkv += row * channels;
+    gb += row * recurrent_heads;
+    out += row * recurrent_heads * dim;
+    m = 1;
+  }
   int col = blockIdx.x * 4 + threadIdx.x / 16;
   int lane = threadIdx.x % 16, h = col / dim;
   float4 s[2] = {state[col * 32 + lane], state[col * 32 + lane + 16]};
@@ -103,12 +121,13 @@ __global__ void norm_gate(const float* x, const float* w, const half* qkvz, half
 extern "C" int infer_four_recurrent(const half* qkvz, const half* ba, const float* weights,
                                     const float* bias, const float* neg_a, const float* norm,
                                     half* tail, float4* state, float* filtered, float2* gb,
-                                    float* pre, half* out, int m, cudaStream_t stream) {
+                                    float* pre, half* out, int m, cudaStream_t stream,
+                                    const int2* rows) {
   using namespace qwen;
-  filter<<<dim3(64, m), 128, 0, stream>>>(qkvz, weights, tail, filtered);
-  tail_update<<<32, 256, 0, stream>>>(tail, qkvz, m);
+  filter<<<dim3(64, m), 128, 0, stream>>>(qkvz, weights, tail, filtered, rows);
+  tail_update<<<dim3(32, rows ? m : 1), 256, 0, stream>>>(tail, qkvz, m, rows);
   gate<<<(m * 32 + 127) / 128, 128, 0, stream>>>(ba, bias, neg_a, gb, m);
-  update<<<1024, 64, 0, stream>>>(state, filtered, gb, pre, m);
+  update<<<dim3(1024, rows ? m : 1), 64, 0, stream>>>(state, filtered, gb, pre, m, rows);
   norm_gate<<<m * 32, 128, 0, stream>>>(pre, norm, qkvz, out);
   return cudaGetLastError();
 }

@@ -130,16 +130,25 @@ impl Matrix {
         row: usize,
         s: Stream,
     ) -> Result<()> {
-        if x.len() < (row + 1) * self.k || logits.len() != self.n {
+        self.project_rows(x, logits, row..row + 1, s)
+    }
+    pub(super) fn project_rows(
+        &self,
+        x: &Buffer<f16>,
+        logits: &Buffer<f32>,
+        rows: std::ops::Range<usize>,
+        s: Stream,
+    ) -> Result<()> {
+        if rows.is_empty() || x.len() < rows.end * self.k || logits.len() < self.n * rows.len() {
             candle_core::bail!("short logit buffer")
         }
-        // SAFETY: read one complete selected row and write n FP32 logits.
+        // SAFETY: every selected row produces n FP32 logits in row-major order.
         qstatus(unsafe {
             infer_q8::infer_q8_project(
                 self.data.ptr(),
-                x.ptr() + 2 * (self.k * row) as u64,
+                x.ptr() + 2 * (self.k * rows.start) as u64,
                 logits.ptr(),
-                1,
+                rows.len() as _,
                 self.n as _,
                 self.k as _,
                 s,

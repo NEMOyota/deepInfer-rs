@@ -8,6 +8,7 @@ pub(super) struct Uploads {
     ids: PinnedHostSlice<u32>,
     features: PinnedHostSlice<u8>,
     positions: PinnedHostSlice<i32>,
+    locations: PinnedHostSlice<i32>,
 }
 pub(super) fn pin<T: DeviceRepr + ValidAsZeroBits>(
     rank: &Rank,
@@ -38,6 +39,7 @@ impl Uploads {
         }
         Ok(Self {
             positions,
+            locations: pin(rank, crate::qwen4::rows::MAX_SLOTS * 2)?,
             ids: pin(rank, MAX_CONTEXT)?,
             features: pin(rank, MAX_CONTEXT * INPUT_BYTES)?,
         })
@@ -49,6 +51,22 @@ impl Uploads {
         }
         self.ids.as_mut_slice().map_err(Error::wrap)?[..n].copy_from_slice(ids);
         Ok(&mut self.features.as_mut_slice().map_err(Error::wrap)?[..n * INPUT_BYTES])
+    }
+
+    pub(super) fn prepare_group(
+        &mut self,
+        plan: &crate::qwen4::rows::DecodeRows,
+    ) -> Result<&mut [u8]> {
+        let map = plan.locations();
+        self.locations.as_mut_slice().map_err(Error::wrap)?[..map.len()].copy_from_slice(map);
+        self.prepare(plan.ids())
+    }
+    pub(super) fn enqueue_group(&self, stage: &mut Stage<'_>, width: usize) -> Result<()> {
+        if !(2..=crate::qwen4::rows::MAX_SLOTS).contains(&width) || width > stage.scratch.id.len() {
+            candle_core::bail!("invalid packed staging width")
+        }
+        let map = self.locations.as_ptr().map_err(Error::wrap)?;
+        self.copy(stage, 0, width, map, 2 * width)
     }
 
     pub(super) fn enqueue(
@@ -69,21 +87,27 @@ impl Uploads {
         // PinnedHostSlice::as_ptr synchronizes an event on the allocating
         // device. Re-enter the destination before submitting the DMA.
         let positions = self.positions.as_ptr().map_err(Error::wrap)?;
+        // SAFETY: start is in the immutable positions array.
+        self.copy(stage, offset, n, unsafe { positions.add(start) }, 1)
+    }
+    fn copy(
+        &self,
+        stage: &mut Stage<'_>,
+        offset: usize,
+        n: usize,
+        pos: *const i32,
+        words: usize,
+    ) -> Result<()> {
         stage.enter()?;
         let stream = stage.rank.stream.cu_stream();
         let b = &mut stage.scratch;
         // SAFETY: buffers hold max_chunk rows. Session drains all streams
-        // before calling prepare again or dropping this storage. Positions
-        // never change and are pinned across all the device contexts.
+        // before calling prepare again or dropping this storage. This also
+        // applies to the first slot's pinned row map for a decode group.
         unsafe {
-            sys::cuMemcpyHtoDAsync_v2(
-                b.pos.ptr(),
-                positions.add(start).cast(),
-                size_of::<i32>(),
-                stream,
-            )
-            .result()
-            .map_err(Error::wrap)?;
+            sys::cuMemcpyHtoDAsync_v2(b.pos.ptr(), pos.cast(), words * size_of::<i32>(), stream)
+                .result()
+                .map_err(Error::wrap)?;
             if stage.input.is_some() {
                 sys::cuMemcpyHtoDAsync_v2(
                     b.id.ptr(),
@@ -134,6 +158,7 @@ mod tests {
             head: None,
             layers: vec![],
             graphs: Vec::new(),
+            group: None,
             scratch: Scratch::new(&b, 3, 64, ReductionOrder::Fixed)?,
         };
         for (start, n) in [(0, 3), (17, 1), (31, 2), (MAX_CONTEXT - 1, 1)] {

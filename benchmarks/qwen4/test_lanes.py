@@ -75,3 +75,21 @@ class LanesTest(unittest.TestCase):
                     lanes.analyze([p, self.write("b", bad)])
         with self.assertRaises(ValueError):
             lanes.analyze([self.write("b", self.rows[:-1])])
+
+    def test_grouped_launches_count_physical_stages_once(self):
+        data = copy.deepcopy(self.rows)
+        data[0].update(dp=1, pp=2, gpus=2, group_graphs=2)
+        data[1].update(width=2, decode_graphs=2, replica_ns=[4000000])
+        data[3].update(replica=0)
+        name = self.write("group", data)
+        self.assertEqual(lanes.analyze([name])[0]["stage_replays"], 2)
+        for row, k, v in [
+            (1, "width", 3),
+            (1, "decode_graphs", 4),
+            (0, "group_graphs", 4),
+        ]:
+            with self.subTest(k=k):
+                bad = copy.deepcopy(data)
+                bad[row][k] = v
+                with self.assertRaises(ValueError):
+                    lanes.analyze([self.write("bad", bad)])

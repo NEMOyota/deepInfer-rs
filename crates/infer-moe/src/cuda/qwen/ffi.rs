@@ -4,7 +4,7 @@ use std::ffi::c_void;
 pub(super) type Stream = *mut c_void;
 pub(super) type Handle = *mut c_void;
 unsafe extern "C" {
-    pub(super) fn infer_four_best(logits: u64, n: i32, scratch: u64, s: Stream) -> i32;
+    pub(super) fn infer_four_best(logits: u64, n: i32, scratch: u64, s: Stream, rows: i32) -> i32;
     pub(super) fn infer_four_attention(
         raw: u64,
         qnorm: u64,
@@ -16,6 +16,7 @@ unsafe extern "C" {
         m: i32,
         s: Stream,
         short_scores: u64,
+        rows: u64,
     ) -> i32;
     pub(super) fn infer_four_handle(
         handle: *mut Handle,
@@ -45,6 +46,7 @@ unsafe extern "C" {
         tail: u64,
         m: i32,
         s: Stream,
+        rows: u64,
     ) -> i32;
     pub(super) fn infer_four_recurrent(
         qkvz: u64,
@@ -61,6 +63,7 @@ unsafe extern "C" {
         out: u64,
         m: i32,
         stream: Stream,
+        rows: u64,
     ) -> i32;
     pub(super) fn infer_four_init(x: u64, emb: u64, m: i32, s: Stream) -> i32;
     pub(super) fn infer_four_norm(x: u64, scale: u64, out: u64, m: i32, s: Stream) -> i32;

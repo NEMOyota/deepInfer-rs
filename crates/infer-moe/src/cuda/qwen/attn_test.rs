@@ -48,6 +48,7 @@ fn attention_keeps_row_order_and_never_reads_past_the_prefix() -> Result<()> {
                     m as _,
                     r.stream.cu_stream().cast(),
                     scores.ptr(),
+                    0,
                 )
             })?;
         }
@@ -131,6 +132,7 @@ fn recurrent_halves_match_scalar_columns_across_the_head_boundary() -> Result<()
                     out.ptr() + row * 4096 * 2,
                     chunk.min(M - lo) as _,
                     r.stream.cu_stream().cast(),
+                    0,
                 )
             })?;
         }

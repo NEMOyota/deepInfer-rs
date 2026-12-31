@@ -13,10 +13,12 @@ pub struct Ticket {
     dispatched: Dispatch,
 }
 impl Ticket {
-    /// Counts physical stage forwards issued for this submission.
+    /// Counts physical stage forwards issued for this submission. A
+    /// grouped forward is charged only to the first ticket.
     pub fn graph_launches(&self) -> u64 {
         self.dispatched.graph
     }
+    /// As for graph launches, count each physical stage only once.
     pub fn eager_forwards(&self) -> u64 {
         self.dispatched.eager
     }
@@ -59,13 +61,18 @@ impl Lane {
         let last = stages.last().expect("checked rank count");
         let b = &last.scratch;
         reduce_scores(last.rank, &b.logits, &b.best)?;
-        let stream = last.rank.stream.cu_stream();
+        self.record_row(stages, b.best.ptr(), b.logits.ptr())
+    }
+    fn record_row(&mut self, stages: &[Stage<'_>], best: u64, logits: u64) -> Result<()> {
+        #[cfg(not(feature = "snapshots"))]
+        let _ = logits;
+        let stream = stages.last().unwrap().rank.stream.cu_stream();
         // SAFETY: only one outstanding step per slot. The owner cannot
         // reuse or inspect these words until the last completion event.
         unsafe {
             sys::cuMemcpyDtoHAsync_v2(
                 self.output.as_mut_ptr().map_err(Error::wrap)?.cast(),
-                b.best.ptr(),
+                best,
                 2 * size_of::<u32>(),
                 stream,
             )
@@ -75,7 +82,7 @@ impl Lane {
             if let Some(dst) = &mut self.logits {
                 sys::cuMemcpyDtoHAsync_v2(
                     dst.as_mut_ptr().map_err(Error::wrap)?.cast(),
-                    b.logits.ptr(),
+                    logits,
                     dst.num_bytes(),
                     stream,
                 )
@@ -110,6 +117,7 @@ pub struct Pipeline<'r> {
     generation: u64,
     poisoned: bool,
 }
+mod decode;
 impl<'r> Pipeline<'r> {
     /// Fixed reduction order and one shared scratch buffer per device.
     /// Pass a valid token to capture one decode graph per slot and device.
@@ -140,7 +148,7 @@ impl<'r> Pipeline<'r> {
         graph_seed: Option<u32>,
         split: &LayerSplit,
     ) -> Result<Self> {
-        if ranks.len() < 2 || !(1..=32).contains(&slots) {
+        if ranks.len() < 2 || !(1..=crate::qwen4::rows::MAX_SLOTS).contains(&slots) {
             candle_core::bail!("pipeline requires at least two ranks and 1..=32 slots")
         }
         let (layout, stages) =

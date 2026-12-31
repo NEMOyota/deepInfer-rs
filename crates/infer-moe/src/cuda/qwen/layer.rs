@@ -28,7 +28,7 @@ macro_rules! scratch {
                 Ok(Self {
                     #[cfg(feature="snapshots")]
                     snapshot:None,
-                    id:Buffer::zeros(r,rows)?,pos:Buffer::zeros(r,1)?,
+                    id:Buffer::zeros(r,rows)?,pos:Buffer::zeros(r,rows*2)?,
                     bytes:Buffer::zeros(r,rows*INPUT_BYTES)?,
                     hidden:Buffer::zeros(r,rows*8192)?,
                     logits:Buffer::zeros(r,vocab)?,best:Buffer::zeros(r,OUTPUT_WORDS)?,
@@ -134,6 +134,36 @@ impl Head {
         self.mix.prepare(b, m)?;
         self.lm.last(&b.mix, &b.logits, m - 1, b.stream)
     }
+    pub(super) fn decode_rows(
+        &self,
+        b: &mut Scratch,
+        m: usize,
+        logits: &Buffer<f32>,
+    ) -> Result<()> {
+        self.mix.prepare(b, m)?;
+        self.lm.project_rows(&b.mix, logits, 0..m, b.stream)
+    }
+}
+// A sequence uses one bank offset throughout the prompt. A decode
+// group starts at the bank base and loads a different index for each row.
+#[derive(Clone, Copy)]
+pub(super) enum Slots {
+    Sequence(usize),
+    Independent,
+}
+impl Slots {
+    fn base(self) -> usize {
+        match self {
+            Self::Sequence(slot) => slot,
+            Self::Independent => 0,
+        }
+    }
+    fn map(self, b: &Scratch) -> u64 {
+        match self {
+            Self::Sequence(_) => 0,
+            Self::Independent => b.pos.ptr(),
+        }
+    }
 }
 struct Lookup {
     kv: Buffer<f16>,
@@ -160,7 +190,7 @@ impl Lookup {
             tail: Bank::new(l.rank, 9 * 8192, slots)?,
         })
     }
-    fn run(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
+    fn run(&mut self, b: &mut Scratch, m: usize, slot: Slots) -> Result<()> {
         // SAFETY: every row has 16 groups of 128 Q8 values. The projection
         // returns four key vectors and one value vector, each of length 2048.
         unsafe {
@@ -179,9 +209,10 @@ impl Lookup {
                 self.wc.ptr(),
                 self.conv.ptr(),
                 b.filtered.ptr(),
-                self.tail.ptr(slot),
+                self.tail.ptr(slot.base()),
                 m as _,
                 b.stream,
+                slot.map(b),
             ))
         }
     }
@@ -235,7 +266,7 @@ impl Attention {
             })))
         }
     }
-    fn forward(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
+    fn forward(&mut self, b: &mut Scratch, m: usize, slot: Slots) -> Result<()> {
         let s = b.stream;
         match self {
             Self::Delta(d) => {
@@ -251,21 +282,22 @@ impl Attention {
                         d.bias.ptr(),
                         d.a.ptr(),
                         d.norm.ptr(),
-                        d.tail.ptr(slot),
-                        d.state.ptr(slot),
+                        d.tail.ptr(slot.base()),
+                        d.state.ptr(slot.base()),
                         b.filtered.ptr(),
                         b.gb.ptr(),
                         b.core.ptr(),
                         b.attended.ptr(),
                         m as _,
                         s,
+                        slot.map(b),
                     )
                 })
             }
             Self::Causal(a) => {
                 a.qkv.product(&b.mix, &b.qkv, m, b.order, s)?;
-                // SAFETY: the session checks pos + m <= 2048 before staging
-                // the position. The current prefix fits both KV arrays.
+                // SAFETY: the host checks pos + m <= 2048 for a prompt,
+                // or distinct slots at positions < 2048 in independent rows.
                 // Only m <= 4 touches the [min(rows,4),16,2048] score buffer.
                 check(unsafe {
                     infer_four_attention(
@@ -273,12 +305,13 @@ impl Attention {
                         a.q.ptr(),
                         a.k.ptr(),
                         b.core.ptr(),
-                        a.cache.ptr(slot),
+                        a.cache.ptr(slot.base()),
                         b.attended.ptr(),
                         b.pos.ptr(),
                         m as _,
                         s,
                         b.short_scores.ptr(),
+                        slot.map(b),
                     )
                 })
             }
@@ -371,7 +404,7 @@ impl<'r> Layer<'r> {
         }
         Ok(())
     }
-    pub(super) fn forward(&mut self, b: &mut Scratch, m: usize, slot: usize) -> Result<()> {
+    pub(super) fn forward(&mut self, b: &mut Scratch, m: usize, slot: Slots) -> Result<()> {
         if let Some(t) = self.lookup.as_mut() {
             t.run(b, m, slot)?;
         }

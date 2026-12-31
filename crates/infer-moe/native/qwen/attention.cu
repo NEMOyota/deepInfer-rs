@@ -5,12 +5,23 @@ namespace {
 constexpr int kv_width = kv_heads * head_dim, q_width = query_heads * head_dim;
 constexpr int projected = 2 * q_width + 2 * kv_width;
 
+// All blocks in a row index a single cache. The pointer for a sequential
+// prompt has already been advanced to its slot. Packed decode always starts
+// at the bank base and uses an independently validated (slot, position).
+template <typename T>
+__device__ __forceinline__ int select_row(T*& kv, const int* start, const int2* rows, int row) {
+  if (!rows) return *start + row;
+  const int2 item = rows[row];
+  kv += item.x * 2 * context * kv_width;
+  return item.y;
+}
+
 // The text input has one position for all rotary sections. The first 64
 // coordinates form 32 pairs. Other head channels only receive RMSNorm.
 __global__ void normalize_qk(const half* raw, const float* qnorm, const float* knorm, float* query,
-                             half* kv, const int* offset) {
+                             half* kv, const int* offset, const int2* rows) {
   const int t = blockIdx.y, h = blockIdx.x, j = threadIdx.x;
-  const int pos = *offset + t;
+  const int pos = select_row(kv, offset, rows, t);
   const bool key = h >= query_heads;
   const int idx = key ? (2 * q_width + (h - query_heads) * 256) : (512 * h);
   const half* input = raw + t * projected + idx;
@@ -109,10 +120,10 @@ __device__ __forceinline__ void weighted(float* z, const half* v, const half* ga
 constexpr int factor = query_heads / kv_heads;
 template <int H>
 __global__ void causal(const float* query, const half* kv, const half* raw, half* out,
-                       const int* offset) {
+                       const int* offset, const int2* rows) {
   static_assert(factor % H == 0);
   __shared__ float scores[H * context];
-  const int row = blockIdx.y, h = blockIdx.x * H, len = *offset + row + 1;
+  const int row = blockIdx.y, h = blockIdx.x * H, len = select_row(kv, offset, rows, row) + 1;
   const half* k = kv + (h / factor) * 256;
   dots<H>(query + row * q_width + h * 256, k, scores, 0, len);
   __syncthreads();
@@ -121,18 +132,21 @@ __global__ void causal(const float* query, const half* kv, const half* raw, half
 }
 
 constexpr int key_tile = 64, col_tile = 64;
-__global__ void score_rows(const float* query, const half* kv, float* scores, const int* pos) {
+__global__ void score_rows(const float* query, const half* kv, float* scores, const int* pos,
+                           const int2* rows) {
   const int row = blockIdx.y, h = blockIdx.x / (context / key_tile);
-  const int len = *pos + row + 1, start = (blockIdx.x % (context / key_tile)) * key_tile;
+  const int len = select_row(kv, pos, rows, row) + 1,
+            start = (blockIdx.x % (context / key_tile)) * key_tile;
   if (start >= len) return;
   dots<1>(query + row * q_width + h * 256, kv + (h / factor) * 256,
           scores + (row * query_heads + h) * context, start, min(start + key_tile, len));
 }
 
 __global__ void apply_scores(const float* scratch, const half* kv, const half* raw, half* out,
-                             const int* pos) {
+                             const int* pos, const int2* rows) {
   constexpr int slices = 256 / col_tile;
-  const int h = blockIdx.x / slices, j = threadIdx.x, row = blockIdx.y, len = *pos + row + 1;
+  const int h = blockIdx.x / slices, j = threadIdx.x, row = blockIdx.y,
+            len = select_row(kv, pos, rows, row) + 1;
   __shared__ float z[context];
   const auto* g = scratch + (row * query_heads + h) * context;
   for (int p = j; p < len; p += 256) z[p] = g[p];
@@ -146,18 +160,18 @@ __global__ void apply_scores(const float* scratch, const half* kv, const half* r
 
 extern "C" int infer_four_attention(const half* raw, const float* qnorm, const float* knorm,
                                     float* query, half* kv, half* out, const int* offset, int m,
-                                    cudaStream_t s, float* scores) {
+                                    cudaStream_t s, float* scores, const int2* rows) {
   using namespace qwen;
-  normalize_qk<<<dim3(18, m), 256, 0, s>>>(raw, qnorm, knorm, query, kv, offset);
+  normalize_qk<<<dim3(18, m), 256, 0, s>>>(raw, qnorm, knorm, query, kv, offset, rows);
   if (m <= 4) {
     score_rows<<<dim3(query_heads * (context / key_tile), m), 256, 0, s>>>(query, kv, scores,
-                                                                           offset);
+                                                                           offset, rows);
     apply_scores<<<dim3(query_heads * (256 / col_tile), m), 256, 0, s>>>(scores, kv, raw, out,
-                                                                         offset);
+                                                                         offset, rows);
   } else if (m < 24) {
-    causal<1><<<dim3(query_heads, m), 256, 0, s>>>(query, kv, raw, out, offset);
+    causal<1><<<dim3(query_heads, m), 256, 0, s>>>(query, kv, raw, out, offset, rows);
   } else {
-    causal<4><<<dim3(query_heads / 4, m), 256, 0, s>>>(query, kv, raw, out, offset);
+    causal<4><<<dim3(query_heads / 4, m), 256, 0, s>>>(query, kv, raw, out, offset, rows);
   }
   return cudaGetLastError();
 }
