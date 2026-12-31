@@ -40,33 +40,54 @@ __global__ void gate(const half* ba, const float* bias, const float* neg_a, floa
   float sp = fmaxf(a, 0.f) + log1pf(__expf(-fabsf(a)));
   gb[i] = make_float2(__expf(sp * neg_a[h]), beta);
 }
-// A warp keeps one column of the recurrent state resident for the entire
-// chunk. A column has 128 elements and is contiguous in key order.
-__global__ void update(float4* state, const float* qkv, const float2* gb, float* out, int m) {
-  int col = blockIdx.x * 4 + threadIdx.x / 32;
-  int lane = threadIdx.x % 32;
-  int h = col / dim;
-  float4 s = state[col * 32 + lane];
-  for (int i = 0; i < m; i++) {
-    const auto* qk = reinterpret_cast<const float4*>(qkv + i * channels);
-    int f = (h % 16) * 32 + lane;
-    float4 q = qk[f], k = qk[f + 512];
-    float v = qkv[i * channels + 4096 + col];
-    float2 a = gb[i * 32 + h];
-    s.x *= a.x;
-    s.y *= a.x;
-    s.z *= a.x;
-    s.w *= a.x;
-    float pred = warp_sum(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
-    float diff = (v - pred) * a.y;
-    s.x += k.x * diff;
-    s.y += k.y * diff;
-    s.z += k.z * diff;
-    s.w += k.w * diff;
-    float y = warp_sum(s.x * q.x + s.y * q.y + s.z * q.z + s.w * q.w);
-    if (lane == 0) out[i * 4096 + col] = y * 0.08838834764831845f;
+// Two columns per warp. A lane holds keys j..j+3 and j+64..j+67.
+// Add their two dot products locally before the 8, 4, 2, 1 shuffles.
+// This gives the same sum tree as a full warp starting with XOR 16.
+__device__ __forceinline__ float column_dot(const float4 (&a)[2], const float4 (&b)[2]) {
+  float t[2];
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    t[i] = a[i].x * b[i].x + a[i].y * b[i].y + a[i].z * b[i].z + a[i].w * b[i].w;
   }
-  state[col * 32 + lane] = s;
+  float x = t[0] + t[1];
+#pragma unroll
+  for (int d = 8; d; d /= 2) x += __shfl_xor_sync(0xffffffffu, x, d, 16);
+  return x;
+}
+
+__global__ void update(float4* __restrict__ state, const float* __restrict__ qkv,
+                       const float2* __restrict__ gb, float* __restrict__ out, int m) {
+  int col = blockIdx.x * 4 + threadIdx.x / 16;
+  int lane = threadIdx.x % 16, h = col / dim;
+  float4 s[2] = {state[col * 32 + lane], state[col * 32 + lane + 16]};
+#pragma unroll 1
+  for (int t = 0; t < m; t++) {
+    const auto* qk = reinterpret_cast<const float4*>(qkv + t * channels);
+    int f = (h % qk_heads) * 32 + lane;
+    float4 q[2] = {qk[f], qk[f + 16]};
+    float4 k[2] = {qk[f + 512], qk[f + 512 + 16]};
+    float2 a = gb[t * 32 + h];
+    float v = qkv[t * channels + 4096 + col];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      s[i].x *= a.x;
+      s[i].y *= a.x;
+      s[i].z *= a.x;
+      s[i].w *= a.x;
+    }
+    float diff = (v - column_dot(s, k)) * a.y;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      s[i].x += k[i].x * diff;
+      s[i].y += k[i].y * diff;
+      s[i].z += k[i].z * diff;
+      s[i].w += k[i].w * diff;
+    }
+    float y = column_dot(s, q);
+    if (lane == 0) out[t * 4096 + col] = y * 0.08838834764831845f;
+  }
+  state[col * 32 + lane] = s[0];
+  state[col * 32 + lane + 16] = s[1];
 }
 __global__ void norm_gate(const float* x, const float* w, const half* qkvz, half* out) {
   int i = blockIdx.x * dim + threadIdx.x;
@@ -87,7 +108,7 @@ extern "C" int infer_four_recurrent(const half* qkvz, const half* ba, const floa
   filter<<<dim3(64, m), 128, 0, stream>>>(qkvz, weights, tail, filtered);
   tail_update<<<32, 256, 0, stream>>>(tail, qkvz, m);
   gate<<<(m * 32 + 127) / 128, 128, 0, stream>>>(ba, bias, neg_a, gb, m);
-  update<<<1024, 128, 0, stream>>>(state, filtered, gb, pre, m);
+  update<<<1024, 64, 0, stream>>>(state, filtered, gb, pre, m);
   norm_gate<<<m * 32, 128, 0, stream>>>(pre, norm, qkvz, out);
   return cudaGetLastError();
 }
