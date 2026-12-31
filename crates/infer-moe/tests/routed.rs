@@ -104,7 +104,7 @@ fn route_regroup_capture_and_refresh() -> Result<()> {
             .is_err()
     );
     assert!(experts.frame(4096 / K + 1, Dispatch::Auto).is_err());
-    for m in [2, 7, 8, 9, 129, 2048] {
+    for m in [2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 2048] {
         let x: Vec<_> = (0..m * H)
             .map(|i| f16::from_f32((i % 41) as f32 / 20. - 1.))
             .collect();

@@ -44,7 +44,7 @@ done
 python "$Q/summarize.py" "$RUN/frozen/plan.json" 4 "$RUN"/tp4-*
 ```
 
-- `direct` assigns one task per route. `grouped` reuses expert weights across up to eight routed rows. `auto` uses the direct path for one row and groups larger inputs.
+- `direct` assigns one task per route. `grouped` reuses expert weights across two 8-row tiles per task. The last task of each expert masks unused routes before scattering. `auto` uses the direct path for one row and groups larger inputs.
 - `half` uses the same dispatch with a scaled FP16 reduction across ranks. It requires nonnegative weights with per-row sum at most 1.001 and two to sixteen ranks. This mode rounds the local sum before the collective. FP32 remains the default.
 - EP partitions whole experts, TP partitions intermediate channels. For example, use `2 2` for four GPUs with two disjoint expert ranges and two channel slices per range. Every rank receives the same routing inputs. This is a replicated input layout with an all-reduce, not an all-to-all token exchange.
 

@@ -54,7 +54,7 @@ int main() {
   }
   int count = 0;
   ok(cudaMemcpy(&count, tasks, sizeof(count), cudaMemcpyDeviceToHost));
-  assert(count == 40);
+  assert(count == top * ((max_m + 15) / 16));
   for (void* p : std::vector<void*>{src, w, dw, x, ids, prob, y, mid, outputs, tasks})
     ok(cudaFree(p));
   puts("Q6_K synthetic expert checks passed");

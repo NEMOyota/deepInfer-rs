@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cmath>
+#include <type_traits>
 namespace {
 using u8 = uint8_t;
 using u32 = uint32_t;
@@ -75,9 +76,13 @@ __device__ __forceinline__ void mma(float4& sum, const uint4& a, const uint2& b)
       : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
 
+// Two 8-row MMA tiles share one decoded expert weight. A 16-bit
+// signed offset covers every route of the 4096-slot batch and the -1
+// padding sentinel. The task still fits in nine 32-bit workspace words.
+constexpr int routes = 16;
 struct Task {
   int expert;
-  int slot[8];
+  int16_t slot[routes];
 };
 // A CTA owns one expert. Keep the ordered list for the whole microbatch
 // before emitting tiles. Each tile only stores flattened (token, rank) IDs.
@@ -108,67 +113,79 @@ __global__ void group(const int* ids, int* size, Task* list, int total, int base
     __syncthreads();
   }
   if (!n) return;
-  const int jobs = (n + 7) / 8;
+  const int jobs = (n + routes - 1) / routes;
   if (t == 0) head = atomicAdd(size, jobs);
   __syncthreads();
   for (int g = t; g < jobs; g += 256) list[head + g].expert = e;
-  for (int i = t; i < jobs * 8; i += 256)
-    list[head + i / 8].slot[i % 8] = i < n ? int(matched[i]) : -1;
+  for (int i = t; i < jobs * routes; i += 256)
+    list[head + i / routes].slot[i % routes] = i < n ? int(matched[i]) : -1;
 }
-// Each warp forms the same 16x8 output tile over a strided K slice.
-// A direct launch has one route per task. A grouped launch gathers up to
-// eight slot IDs, scatters back by (token, route), and leaves no padded
-// slots in the final reduction. Task order never determines sum order.
-template <int Warps, bool Fuse>
+// Task issue order may change between captures. Scatter by the original
+// flat (token, selection) index so the output reduction order never changes.
+template <int Warps, bool Fuse, bool Grouped>
 __global__ void grouped6(Matrix W, Matrix U, const uint2* __restrict__ x, half* y, int kt, int n,
                          int stride, int experts, int base, const int* count, const Task* jobs,
                          const int* ids) {
-  const int idx = blockIdx.y;
-  const int lane = threadIdx.x & 31, g = lane / 4, warp = threadIdx.x / 32;
-  if (count && idx >= *count) return;
-  const int e = count ? jobs[idx].expert : ids[idx] - base;
+  constexpr int T = Grouped ? routes / 8 : 1;
+  int idx = blockIdx.y;
+  if (Grouped && idx >= *count) return;
+  int e = Grouped ? jobs[idx].expert : ids[idx] - base;
   if (e < 0 || e >= experts) return;
-  const int src = count ? jobs[idx].slot[g] : idx;
-  const int tile = (e * (n / 16) + blockIdx.x) * kt;
-  const int row = (max(0, src) / stride) * kt * 4 + (lane & 3);
-  float4 p = {}, q = {};
-  for (int k = warp; k < kt; k += Warps) {
-    uint2 in = x[row + k * 4];
-    auto a = W.at(tile + k, lane);
-    if constexpr (Fuse) {
-      auto b = U.at(tile + k, lane);
-      mma(q, b, in);
-    }
-    mma(p, a, in);
+  int lane = threadIdx.x & 31, g = lane / 4, warp = threadIdx.x / 32;
+  int tile = (e * (n / 16) + blockIdx.x) * kt;
+  int rows[T];
+#pragma unroll
+  for (int j = 0; j < T; j++) {
+    int src = Grouped ? jobs[idx].slot[8 * j + g] : idx;
+    // A padded lane can safely load the task's first real route. The
+    // global slot zero may belong to another expert-parallel rank.
+    if (Grouped && src < 0) src = jobs[idx].slot[0];
+    rows[j] = (src / stride) * kt * 4 + (lane & 3);
   }
-  __shared__ float buf[Fuse ? 2 : 1][4][Warps][32];
-  buf[0][0][warp][lane] = p.x;
-  buf[0][1][warp][lane] = p.y;
-  buf[0][2][warp][lane] = p.z;
-  buf[0][3][warp][lane] = p.w;
-  if constexpr (Fuse) {
-    buf[1][0][warp][lane] = q.x;
-    buf[1][1][warp][lane] = q.y;
-    buf[1][2][warp][lane] = q.z;
-    buf[1][3][warp][lane] = q.w;
+  float4 p[T] = {}, q[T] = {};
+  for (int k = warp; k < kt; k += Warps) {
+    auto a = W.at(tile + k, lane);
+    uint4 b;
+    if constexpr (Fuse) b = U.at(tile + k, lane);
+#pragma unroll
+    for (int j = 0; j < T; j++) {
+      uint2 in = x[rows[j] + k * 4];
+      if constexpr (Fuse) mma(q[j], b, in);
+      mma(p[j], a, in);
+    }
+  }
+  __shared__ float buf[T][Fuse ? 2 : 1][4][Warps][32];
+#pragma unroll
+  for (int j = 0; j < T; j++) {
+    buf[j][0][0][warp][lane] = p[j].x;
+    buf[j][0][1][warp][lane] = p[j].y;
+    buf[j][0][2][warp][lane] = p[j].z;
+    buf[j][0][3][warp][lane] = p[j].w;
+    if constexpr (Fuse) {
+      buf[j][1][0][warp][lane] = q[j].x;
+      buf[j][1][1][warp][lane] = q[j].y;
+      buf[j][1][2][warp][lane] = q[j].z;
+      buf[j][1][3][warp][lane] = q[j].w;
+    }
   }
   __syncthreads();
-  for (int pos = threadIdx.x; pos < (count ? 128 : 16); pos += Warps * 32) {
-    const int dest = count ? jobs[idx].slot[pos / 16] : idx;
+  for (int pos = threadIdx.x; pos < (Grouped ? 128 * T : 16); pos += Warps * 32) {
+    int dest = Grouped ? jobs[idx].slot[pos / 16] : idx;
     if (dest >= 0) {
-      int c = pos % 16;
-      int a = (c / 8) * 2 + ((pos / 16) & 1), b = (c % 8) * 4 + pos / 32;
+      int c = pos % 16, j = pos / 128;
+      int a = (c / 8) * 2 + ((pos / 16) & 1), b = (c % 8) * 4 + (pos / 32) % 4;
       float gate = 0, up = 0;
 #pragma unroll
-      for (int j = 0; j < Warps; j++) {
-        gate += buf[0][a][j][b];
-        if constexpr (Fuse) up += buf[1][a][j][b];
+      for (int s = 0; s < Warps; s++) {
+        gate += buf[j][0][a][s][b];
+        if constexpr (Fuse) up += buf[j][1][a][s][b];
       }
-      if constexpr (Fuse) gate = (gate / (1.f + expf(-gate))) * up;
+      if constexpr (Fuse) gate = gate / (1.f + expf(-gate)) * up;
       y[dest * n + blockIdx.x * 16 + c] = __float2half_rn(gate);
     }
   }
 }
+
 // The local sum stays in FP32. Optionally convert it in the final store,
 // avoiding a separate read+convert launch before NCCL.
 __global__ void reduce(const int* ids, const float* weight, const half2* data, void* out, int top,
@@ -224,8 +241,8 @@ extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, co
   if (grouped) {
     if (total > 4096) return cudaErrorInvalidValue;
     // A new expert can consume one slot alone. Each additional
-    // task for that expert needs at least eight more slots.
-    cap = min(total, experts) + max(total - experts, 0) / 8;
+    // task for that expert requires a full previous task.
+    cap = min(total, experts) + max(total - experts, 0) / routes;
     auto err = cudaMemsetAsync(work, 0, sizeof(int), stream);
     if (err) return err;
     group<<<experts, 256, 0, stream>>>(ids, work, tasks, total, base);
@@ -233,16 +250,23 @@ extern "C" int infer_six_run(const u32* gate, const u32* up, const u32* down, co
   }
   Matrix a = matrix(gate, weights), b = matrix(up, weights), c = matrix(down, weights);
   auto input = reinterpret_cast<const uint2*>(x);
-  grouped6<8, true><<<dim3(d / 16, cap), 256, 0, stream>>>(a, b, input, mid, h / 16, d, top,
-                                                           experts, base, count, tasks, ids);
-  auto tmp = reinterpret_cast<const uint2*>(mid);
-  if ((fixed_order || total <= 8) && d >= 512) {
-    grouped6<8, false><<<dim3(h / 16, cap), 256, 0, stream>>>(c, c, tmp, outputs, d / 16, h, 1,
-                                                              experts, base, count, tasks, ids);
-  } else {
-    grouped6<4, false><<<dim3(h / 16, cap), 128, 0, stream>>>(c, c, tmp, outputs, d / 16, h, 1,
-                                                              experts, base, count, tasks, ids);
-  }
+  auto project = [&](auto mode) {
+    constexpr bool Grouped = decltype(mode)::value;
+    grouped6<8, true, Grouped><<<dim3(d / 16, cap), 256, 0, stream>>>(
+        a, b, input, mid, h / 16, d, top, experts, base, count, tasks, ids);
+    auto tmp = reinterpret_cast<const uint2*>(mid);
+    if ((fixed_order || total <= 8) && d >= 512) {
+      grouped6<8, false, Grouped><<<dim3(h / 16, cap), 256, 0, stream>>>(
+          c, c, tmp, outputs, d / 16, h, 1, experts, base, count, tasks, ids);
+    } else {
+      grouped6<4, false, Grouped><<<dim3(h / 16, cap), 128, 0, stream>>>(
+          c, c, tmp, outputs, d / 16, h, 1, experts, base, count, tasks, ids);
+    }
+  };
+  if (grouped)
+    project(std::true_type{});
+  else
+    project(std::false_type{});
   reduce<<<dim3((h / 2 + 255) / 256, m), 256, 0, stream>>>(
       ids, prob, reinterpret_cast<const half2*>(outputs), y, top, h / 2, experts, base, scale);
   return cudaGetLastError();
