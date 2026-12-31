@@ -5,7 +5,7 @@ use candle_core::{Error, Result};
 use infer_moe::{
     checkpoint::Checkpoint,
     cuda::{Rank, qwen::Pipeline},
-    qwen4::{MAX_CHUNK, MAX_CONTEXT},
+    qwen4::{LayerSplit, MAX_CHUNK, MAX_CONTEXT},
 };
 use serde_json::json;
 use std::{collections::VecDeque, env, fs, sync::mpsc, thread, time::Instant};
@@ -58,6 +58,7 @@ impl Case {
     }
 }
 struct Plan {
+    split: LayerSplit,
     pp: usize,
     dp: usize,
     slots: usize,
@@ -70,7 +71,7 @@ impl Plan {
     fn parse(args: &[String]) -> Result<Self> {
         if args.len() < 6 {
             candle_core::bail!(
-                "qwen4_lanes GPUS TOTAL_SLOTS CHUNK INPUT_IDS PLAN [--replicas N] GGUF..."
+                "qwen4_lanes GPUS TOTAL_SLOTS CHUNK INPUT_IDS PLAN [--replicas N] [--layers L1,L2,...] GGUF..."
             )
         }
         let count = number(&args[0])?;
@@ -101,11 +102,21 @@ impl Plan {
         {
             candle_core::bail!("invalid replay geometry")
         }
+        let (split, idx) = if args.get(idx).is_some_and(|s| s == "--layers") && args.len() > idx + 2
+        {
+            (args[idx + 1].parse::<LayerSplit>()?, idx + 2)
+        } else {
+            (LayerSplit::even(count / dp)?, idx)
+        };
+        if split.stages().len() != count / dp {
+            candle_core::bail!("layer counts must match GPUs per replica")
+        }
         let cases = source
             .lines()
             .map(|v| Case::parse(v, slots, dp))
             .collect::<Result<_>>()?;
         Ok(Self {
+            split,
             pp: count / dp,
             dp,
             slots,
@@ -199,12 +210,13 @@ fn worker(
     let ranks = (0..plan.pp)
         .map(|i| Rank::new(r * plan.pp + i, part.clone(), None))
         .collect::<Result<Vec<_>>>()?;
-    let mut model = Pipeline::load(
+    let mut model = Pipeline::load_split(
         &db,
         &ranks,
         plan.chunk,
         plan.slots / plan.dp,
         Some(plan.ids[0]),
+        &plan.split,
     )?;
     tx.send(Ok(Signal::Loaded(model.graphs())))
         .map_err(stopped)?;
@@ -235,7 +247,7 @@ fn measure(plan: &Plan, workers: Vec<Replica>, init: Instant) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"gpus":plan.dp*plan.pp,"dp":plan.dp,"pp":plan.pp,"slots":plan.slots,"graphs":graphs,"chunk":plan.chunk,"load_ms":init.elapsed().as_secs_f64()*1000.})
+        json!({"layers":plan.split.stages().iter().map(|s|s.len()).collect::<Vec<_>>(),"gpus":plan.dp*plan.pp,"dp":plan.dp,"pp":plan.pp,"slots":plan.slots,"graphs":graphs,"chunk":plan.chunk,"load_ms":init.elapsed().as_secs_f64()*1000.})
     );
     let per = plan.slots / plan.dp;
     for (i, c) in plan.cases.iter().enumerate() {

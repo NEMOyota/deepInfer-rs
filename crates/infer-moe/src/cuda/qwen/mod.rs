@@ -2,7 +2,9 @@
 //! sequence at a time. Pipeline shares weights and scratch across slots,
 //! keeping their recurrent history and KV state separate.
 use super::*;
-use crate::qwen4::{HIDDEN, History, INPUT_BYTES, LAYERS, MAX_CHUNK, MAX_CONTEXT, TextLayout};
+use crate::qwen4::{
+    HIDDEN, History, INPUT_BYTES, LAYERS, LayerSplit, MAX_CHUNK, MAX_CONTEXT, TextLayout,
+};
 use layer::{Head, Input, Layer, Scratch};
 use std::ops::Range;
 use storage::Loader;
@@ -167,23 +169,23 @@ fn load_stages<'r>(
     max_chunk: usize,
     order: ReductionOrder,
     slots: usize,
+    split: &LayerSplit,
 ) -> Result<(TextLayout, Vec<Stage<'r>>)> {
-    let layout = TextLayout::open(db)?;
-    if ranks.is_empty() || ranks.len() > LAYERS / 2 || !(1..=MAX_CHUNK).contains(&max_chunk) {
+    if ranks.len() != split.stages().len() || !(1..=MAX_CHUNK).contains(&max_chunk) {
         candle_core::bail!("invalid layer partition or chunk limit")
     }
+    let layout = TextLayout::open(db)?;
     let full = db.shape()?.partition(1, 1, 0)?;
     let mut stages = vec![];
-    for (i, r) in ranks.iter().enumerate() {
+    for (r, range) in ranks.iter().zip(split.stages()) {
         if r.part != full {
             candle_core::bail!("this layer split needs full local experts")
         }
-        let range = i * LAYERS / ranks.len()..(i + 1) * LAYERS / ranks.len();
         r.stream.context().bind_to_thread().map_err(Error::wrap)?;
         stages.push(Stage::load(
             r,
             db,
-            range,
+            range.clone(),
             max_chunk,
             layout.vocabulary(),
             order,
@@ -218,7 +220,14 @@ impl<'r> Session<'r> {
         max_chunk: usize,
         order: ReductionOrder,
     ) -> Result<Self> {
-        let (layout, stages) = load_stages(db, ranks, max_chunk, order, 1)?;
+        let (layout, stages) = load_stages(
+            db,
+            ranks,
+            max_chunk,
+            order,
+            1,
+            &LayerSplit::even(ranks.len())?,
+        )?;
         Ok(Self {
             layout,
             history: History::default(),

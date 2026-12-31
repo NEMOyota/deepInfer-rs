@@ -7,13 +7,15 @@ use infer_moe::{
         Rank,
         qwen::{Pipeline, ReductionOrder, Session},
     },
-    qwen4::{MAX_CHUNK, MAX_CONTEXT},
+    qwen4::{LayerSplit, MAX_CHUNK, MAX_CONTEXT},
 };
 use std::{env, fs};
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 4 {
-        candle_core::bail!("qwen4_isolation INPUT_IDS GPUS eager|graph GGUF...")
+        candle_core::bail!(
+            "qwen4_isolation INPUT_IDS GPUS eager|graph [--layers L1,L2,...] GGUF..."
+        )
     }
     let ids = fs::read_to_string(&args[0])?
         .lines()
@@ -31,7 +33,12 @@ fn main() -> Result<()> {
         "eager" => None,
         _ => candle_core::bail!("unknown mode"),
     };
-    let db = Checkpoint::open(&args[3..])?;
+    let (split, path) = if args[3] == "--layers" && args.len() >= 6 {
+        (args[4].parse::<LayerSplit>()?, 5)
+    } else {
+        (LayerSplit::even(count)?, 3)
+    };
+    let db = Checkpoint::open(&args[path..])?;
     let part = db.shape()?.partition(1, 1, 0)?;
     let ranks = (0..count)
         .map(|i| Rank::new(i, part.clone(), None))
@@ -64,7 +71,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    let mut model = Pipeline::load(&db, &ranks, 176, 4, seed)?;
+    let mut model = Pipeline::load_split(&db, &ranks, 176, 4, seed, &split)?;
     assert_eq!(model.graphs(), if seed.is_some() { count * 4 } else { 0 });
     model.enable_logit_copies()?;
     let mut checks = 0;
@@ -147,7 +154,7 @@ fn main() -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"full_vector_comparisons":checks,"cancelled":4,"observed_in_flight":nonready,"gpus":count,"slots":4,"capture":seed.is_some()})
+        serde_json::json!({"full_vector_comparisons":checks,"cancelled":4,"observed_in_flight":nonready,"gpus":count,"slots":4,"capture":seed.is_some(),"layers":split.stages().iter().map(|s|s.len()).collect::<Vec<_>>()})
     );
     Ok(())
 }

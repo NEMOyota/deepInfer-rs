@@ -105,3 +105,22 @@ cargo run --release --locked -p infer-moe --features snapshots --example qwen4_i
 ```
 
 `qwen4_isolation` 独立校验串行参考和多槽流水线的全部 logits，包括交错提交、倒序回收、在途取消、复用、越界输入和带未完成请求退出。将 `graph` 换成 `eager` 可检查非图路径。
+
+## 按实际耗时分层
+
+最后一级除了本层的注意力和专家，还要做词表投影。可以在加载时给每卡指定不同的层数。层的顺序、归约顺序、相邻传输次数都不变。输入嵌入仍在第一张卡上，输出投影仍在最后一张卡上。任何一级分到零层、层数之和不等于 40 或分区数和每副本设备数不同，加载都会失败。
+
+```bash
+for layout in 10,10,10,10 11,11,11,7 20,20 22,18; do
+  case "$layout" in
+    *,*,*,*) copies=1 ;;
+    *) copies=2 ;;
+  esac
+  cargo run --release --locked -p infer-moe --features cuda --example qwen4_lanes -- \
+    4 8 256 "$out/inputs/forced2040.ids" "$out/plan" --replicas "$copies" \
+    --layers "$layout" "$WEIGHTS"/*.gguf > "$out/$layout.jsonl"
+done
+python3 benchmarks/qwen4/lanes.py "$out/"*,*.jsonl
+```
+
+逐位检查也可以加 `--layers`，例如 `qwen4_isolation "$out/inputs/forced2040.ids" 4 graph --layers 11,11,11,7 "$WEIGHTS"/*.gguf`。参考侧始终采用均分布局并关闭图。上述两种非均匀划分面向 20 GiB 的 RTX 3080，不会自动替用户选择。层数调整会改变各卡权重和状态占用，特别要关注新增层所在卡的显存。

@@ -112,10 +112,31 @@ impl<'r> Pipeline<'r> {
         slots: usize,
         graph_seed: Option<u32>,
     ) -> Result<Self> {
+        Self::load_split(
+            db,
+            ranks,
+            max_chunk,
+            slots,
+            graph_seed,
+            &LayerSplit::even(ranks.len())?,
+        )
+    }
+
+    /// Override the contiguous partition to compensate for unequal stage
+    /// times, for instance when the last stage also projects a large vocab.
+    pub fn load_split(
+        db: &Checkpoint,
+        ranks: &'r [Rank],
+        max_chunk: usize,
+        slots: usize,
+        graph_seed: Option<u32>,
+        split: &LayerSplit,
+    ) -> Result<Self> {
         if ranks.len() < 2 || !(1..=32).contains(&slots) {
             candle_core::bail!("pipeline requires at least two ranks and 1..=32 slots")
         }
-        let (layout, stages) = load_stages(db, ranks, max_chunk, ReductionOrder::Fixed, slots)?;
+        let (layout, stages) =
+            load_stages(db, ranks, max_chunk, ReductionOrder::Fixed, slots, split)?;
         let links = ranks
             .windows(2)
             .map(|r| link::Link::new(&r[0], &r[1], max_chunk))

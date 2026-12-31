@@ -118,3 +118,24 @@ cargo test --locked -p infer-moe --features text
 cargo test --locked --release -p infer-moe --features cuda --lib --test routed \
   -- --ignored --test-threads=1
 ```
+
+## Pipeline versus data parallel replicas
+
+Use the [multi-request example](../../docs/qwen4.md#多请求流水线和数据并行)
+with the same GPU set, prompt history and plan for both arms. In that
+example, indices start at zero and input to request `j` starts at
+`137*j mod 2040` on the first line of `forced2040.ids`. Each reported choice
+is the model's own top token and score. Its next input is teacher forced.
+Each repetition starts in a fresh process. Keep the warmup rows separate.
+
+```bash
+python3 benchmarks/qwen4/lanes.py "$out/1.jsonl" "$out/2.jsonl"
+```
+
+The checker recomputes rates and latency from the slowest replica and the
+per-request host completion timestamps. It validates the planned number of
+tickets, their slot owners and the exact greedy token and top logit across
+every supplied file. A request is admitted at the previous completion on
+that slot, or at the window origin if the slot was idle. The timer covers
+reset, input lookup, prefill and decoding. Model startup, writing results,
+tokenization and network I/O are outside it.

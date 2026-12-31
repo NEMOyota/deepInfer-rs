@@ -9,6 +9,9 @@ use candle_core::{
     quantized::{GgmlDType, gguf_file::Value},
 };
 
+mod split;
+pub use split::LayerSplit;
+
 const HEADS: usize = 16;
 const HSIZE: usize = 128;
 pub const TABLE_ROW_BYTES: usize = HSIZE / 32 * 34;
