@@ -7,3 +7,6 @@ pub use partition::{ExpertShape, Partition};
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod qwen4;
+
+#[cfg(feature = "text")]
+pub mod tokenizer;

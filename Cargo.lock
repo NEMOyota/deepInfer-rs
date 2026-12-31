@@ -941,6 +941,7 @@ dependencies = [
  "infer-q8",
  "serde_json",
  "tempfile",
+ "tokenizers",
 ]
 
 [[package]]
