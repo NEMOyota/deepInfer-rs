@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 9 {
         candle_core::bail!(
-            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph|fixed|fixed-graph bench|logits|greedy REPEATS STEPS CHUNK GGUF..."
+            "qwen4_text INPUT_IDS OUT_DIR GPUS eager|graph|fixed|fixed-graph bench|logits|greedy REPEATS STEPS CHUNK [--pipeline] GGUF..."
         )
     }
     let dir = Path::new(&args[1]);
@@ -79,12 +79,16 @@ fn main() -> Result<()> {
         None
     };
     let start = Instant::now();
-    let db = Checkpoint::open(&args[8..])?;
+    let pipeline = args[8] == "--pipeline";
+    let db = Checkpoint::open(&args[8 + usize::from(pipeline)..])?;
     let part = db.shape()?.partition(1, 1, 0)?;
     let ranks = (0..count)
         .map(|i| Rank::new(i, part.clone(), None))
         .collect::<Result<Vec<_>>>()?;
     let mut model = Session::load_with_order(&db, &ranks, chunk, order)?;
+    if pipeline {
+        model.enable_pipeline()?;
+    }
     let init = ms(start);
     let t = Instant::now();
     if graph {
@@ -94,7 +98,7 @@ fn main() -> Result<()> {
         log,
         "{}",
         json!({"gpus":count,"init_ms":init,"capture_ms":ms(t),"eos":model.eos(),
-        "device_readout":greedy,"order":format!("{order:?}"),"teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
+        "pipeline":pipeline,"device_readout":greedy,"order":format!("{order:?}"),"teacher":!teacher.is_empty(),"graph":graph,"chunk":chunk,"prompt":prompt.len()})
     )?;
     for r in 0..repeats {
         model.reset()?;
@@ -105,6 +109,10 @@ fn main() -> Result<()> {
         if dump {
             assert!(model.forward(&[]).is_err());
             assert!(model.forward(&[u32::MAX]).is_err());
+            let mut truncated = vec![prompt[0]; chunk + 1];
+            truncated[chunk] = u32::MAX;
+            assert!(model.forward(&truncated).is_err());
+            assert!(model.forward(&vec![prompt[0]; MAX_CONTEXT + 1]).is_err());
             assert_eq!(model.position(), 0);
         }
         let mut rows = Vec::with_capacity(steps);
@@ -123,18 +131,14 @@ fn main() -> Result<()> {
                 std::slice::from_ref(&token)
             };
             let mut logits = Vec::new();
-            let mut top = 0;
-            let mut score = 0.;
+            let (mut top, mut score);
             if greedy {
-                for part in ids.chunks(chunk) {
-                    let choice = model.greedy(part)?;
-                    top = choice.id;
-                    score = choice.logit;
-                }
+                let choice = model.greedy(ids)?;
+                top = choice.id;
+                score = choice.logit;
             } else {
-                for part in ids.chunks(chunk) {
-                    logits = model.forward(part)?;
-                }
+                logits = model.forward(ids)?;
+                top = 0;
                 score = logits[0];
                 for (i, &x) in logits.iter().enumerate().skip(1) {
                     if x > score {

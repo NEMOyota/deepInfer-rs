@@ -10,6 +10,7 @@ use storage::Loader;
 mod attn_test;
 mod ffi;
 mod layer;
+mod link;
 mod storage;
 
 // One (id, score) pair per CUDA block and one for the final reduction.
@@ -109,7 +110,7 @@ impl<'r> Stage<'r> {
             .bind_to_thread()
             .map_err(Error::wrap)
     }
-    fn submit(&mut self, m: usize) -> Result<()> {
+    fn submit(&mut self, m: usize, output: bool) -> Result<()> {
         let b = &mut self.scratch;
         if let Some(embedding) = &self.input {
             embedding.run(b, m)?;
@@ -117,23 +118,22 @@ impl<'r> Stage<'r> {
         for layer in &mut self.layers {
             layer.forward(b, m)?;
         }
-        if let Some(head) = &self.head {
+        if output && let Some(head) = &self.head {
             head.run(b, m)?;
         }
         Ok(())
     }
-    fn forward(&mut self, m: usize, start: usize) -> Result<()> {
+    fn forward(&mut self, m: usize, _start: usize, output: bool) -> Result<()> {
         #[cfg(feature = "snapshots")]
         if let Some((_, pos)) = &mut self.scratch.snapshot {
-            *pos = start;
+            *pos = _start;
         }
-        self.scratch.pos.upload(self.rank, &[start as i32])?;
         if m == 1
             && let Some(graph) = &self.graph
         {
             graph.launch().map_err(Error::wrap)?;
         } else {
-            self.submit(m)?;
+            self.submit(m, output)?;
         }
         Ok(())
     }
@@ -152,6 +152,7 @@ pub struct Session<'r> {
     max_chunk: usize,
     poisoned: bool,
     stages: Vec<Stage<'r>>,
+    links: Vec<link::Link>,
 }
 impl<'r> Session<'r> {
     /// Supply independent ranks with complete local experts. Each stage
@@ -194,8 +195,24 @@ impl<'r> Session<'r> {
             max_chunk,
             poisoned: false,
             stages,
+            links: Vec::new(),
         })
     }
+    /// Queue transfers between neighboring stages with cross-device
+    /// CUDA events. Reserve one portable host slab per edge before inference.
+    /// If pinning fails the original synchronous path remains available.
+    pub fn enable_pipeline(&mut self) -> Result<()> {
+        if self.poisoned || self.cursor != 0 || !self.links.is_empty() || self.stages.len() < 2 {
+            candle_core::bail!("expected a fresh multi-stage session")
+        }
+        self.links = self
+            .stages
+            .windows(2)
+            .map(|ab| link::Link::new(ab[0].rank, ab[1].rank, self.max_chunk))
+            .collect::<Result<_>>()?;
+        Ok(())
+    }
+
     /// Save diagnostic activations to a fresh directory during an eager run.
     /// Enabling snapshots synchronizes GPU work at each layer boundary.
     #[cfg(feature = "snapshots")]
@@ -244,7 +261,7 @@ impl<'r> Session<'r> {
         let mut graphs = Vec::new();
         for stage in &mut self.stages {
             stage.enter()?;
-            graphs.push(stage.rank.capture(|| stage.submit(1))?);
+            graphs.push(stage.rank.capture(|| stage.submit(1, true))?);
         }
         for (stage, graph) in self.stages.iter_mut().zip(graphs) {
             stage.graph = Some(graph);
@@ -253,6 +270,8 @@ impl<'r> Session<'r> {
     }
     /// Return full logits for the last supplied token. Invalid host input
     /// cannot change state. An asynchronous error requires a reset.
+    /// Larger inputs split internally at the configured chunk size. Only the
+    /// final chunk needs logits and synchronization with the application.
     pub fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.step(ids, |stage| {
             let logits = &stage.scratch.logits;
@@ -269,32 +288,62 @@ impl<'r> Session<'r> {
         self.step(ids, |s| argmax(s.rank, &s.scratch.logits, &s.scratch.best))
     }
     fn step<T>(&mut self, ids: &[u32], read: impl FnOnce(&Stage<'r>) -> Result<T>) -> Result<T> {
-        let m = ids.len();
-        if self.poisoned || m == 0 || m > self.max_chunk || self.cursor + m > MAX_CONTEXT {
-            candle_core::bail!("invalid chunk or decoder state")
+        if self.poisoned || ids.is_empty() || ids.len() > MAX_CONTEXT - self.cursor {
+            candle_core::bail!("invalid sequence or decoder state")
         }
-        let mut features = vec![0; INPUT_BYTES * m];
-        let next = self.layout.lookup(self.history, ids, &mut features)?;
+        // Resolve and validate the entire prompt before touching recurrent state.
+        let mut features = vec![0; INPUT_BYTES * ids.len()];
+        let mut next = self.history;
+        let parts = ids
+            .chunks(self.max_chunk)
+            .zip(features.chunks_mut(INPUT_BYTES * self.max_chunk));
+        for (part, bytes) in parts {
+            next = self.layout.lookup(next, part, bytes)?;
+        }
         self.poisoned = true;
-        let mut output = vec![];
-        for (i, stage) in self.stages.iter_mut().enumerate() {
-            stage.enter()?;
-            if i == 0 {
-                stage.scratch.id.upload(stage.rank, ids)?;
-                stage.scratch.bytes.upload(stage.rank, &features)?;
-            } else {
-                stage.scratch.hidden.upload(stage.rank, &output)?;
-            }
-            stage.forward(m, self.cursor)?;
-            if stage.head.is_none() {
-                output = stage.scratch.hidden.read(stage.rank, m * 8192)?;
-            }
+        let chunks = ids
+            .chunks(self.max_chunk)
+            .zip(features.chunks(INPUT_BYTES * self.max_chunk));
+        let last = chunks.len() - 1;
+        for (i, (part, bytes)) in chunks.enumerate() {
+            self.enqueue(part, bytes, self.cursor + i * self.max_chunk, i == last)?;
         }
         let output = read(self.stages.last().expect("checked nonempty ranks"))?;
+        // A dependency orders copies but does not propagate remote device
+        // errors. Check every producer before publishing new history.
+        if !self.links.is_empty() {
+            for stage in &self.stages[..self.stages.len() - 1] {
+                stage.rank.synchronize()?;
+            }
+        }
         self.history = next;
-        self.cursor += m;
+        self.cursor += ids.len();
         self.poisoned = false;
         Ok(output)
+    }
+
+    fn enqueue(&mut self, ids: &[u32], features: &[u8], start: usize, output: bool) -> Result<()> {
+        let m = ids.len();
+        for i in 0..self.stages.len() {
+            let (prev, rest) = self.stages.split_at_mut(i);
+            let stage = &mut rest[0];
+            stage.enter()?;
+            stage.scratch.pos.upload(stage.rank, &[start as i32])?;
+            if let Some(src) = prev.last() {
+                if self.links.is_empty() {
+                    let host = src.scratch.hidden.read(src.rank, m * 4 * HIDDEN)?;
+                    stage.enter()?;
+                    stage.scratch.hidden.upload(stage.rank, &host)?;
+                } else {
+                    self.links[i - 1].copy(&src.scratch.hidden, &mut stage.scratch.hidden, m)?;
+                }
+            } else {
+                stage.scratch.id.upload(stage.rank, ids)?;
+                stage.scratch.bytes.upload(stage.rank, features)?;
+            }
+            stage.forward(m, start, output)?;
+        }
+        Ok(())
     }
 }
 
