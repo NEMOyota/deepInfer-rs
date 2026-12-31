@@ -204,6 +204,7 @@ struct Owner<B> {
     monitor: Monitor<B>,
     pool: ReplicaSet<B>,
     clients: BTreeMap<Id, Client>,
+    terminal: Vec<(mpsc::Sender<Chunk>, Chunk)>,
     shared: Arc<Shared>,
     input: input::Receiver<Submit>,
     stats: Stats,
@@ -258,6 +259,7 @@ impl Broker {
             watchdogs: vec![(0, Instant::now()); pool.engines().len()],
             pool,
             clients: BTreeMap::new(),
+            terminal: Vec::new(),
             shared: shared.clone(),
             input,
             stats: Stats::default(),
@@ -477,16 +479,19 @@ impl<B: Backend> Owner<B> {
                     self.stats.failed += 1;
                 }
                 if !stalled && !c.abandoned {
-                    let _ = c.tx.try_send(Chunk {
-                        ids: s.output.into(),
-                        end: Some(End {
-                            stop_token_id,
-                            reason,
-                            input: s.request.prompt.len(),
-                            reused: s.progress.reused,
-                            generated: s.progress.generated,
-                        }),
-                    });
+                    self.terminal.push((
+                        c.tx.clone(),
+                        Chunk {
+                            ids: s.output.into(),
+                            end: Some(End {
+                                stop_token_id,
+                                reason,
+                                input: s.request.prompt.len(),
+                                reused: s.progress.reused,
+                                generated: s.progress.generated,
+                            }),
+                        },
+                    ));
                 }
                 retry = true;
                 return false;
@@ -504,7 +509,13 @@ impl<B: Backend> Owner<B> {
             }
             true
         });
+        // A client may read /metrics immediately upon receiving its last
+        // chunk. Publish the corresponding retirement first, without holding
+        // the stats lock while waking clients.
         self.publish();
+        for (tx, chunk) in self.terminal.drain(..) {
+            let _ = tx.try_send(chunk);
+        }
         Ok(retry)
     }
 

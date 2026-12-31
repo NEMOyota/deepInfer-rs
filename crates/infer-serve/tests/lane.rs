@@ -285,3 +285,75 @@ async fn opt_in_trace_is_per_replica_and_does_not_overwrite_logs() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn terminal_reply_cannot_overtake_retirement_metrics() {
+    use infer_core::{Backend, BatchPlan, Capabilities, Completion, SubmitOutcome};
+    use infer_serve::lane::Monitor;
+    use std::{
+        cell::Cell,
+        sync::mpsc,
+        task::{Context, Waker},
+    };
+
+    // Pause the owner at a precise point between page release and publication.
+    // No sleeps or timing assumptions about which thread runs first.
+    struct Gated {
+        sim: Ready,
+        ready: Cell<bool>,
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl Backend for Gated {
+        fn capabilities(&self) -> Capabilities {
+            self.sim.capabilities()
+        }
+        fn submit(&mut self, plan: &BatchPlan, now: u64) -> SubmitOutcome {
+            self.sim.submit(plan, now)
+        }
+        fn poll(&mut self, now: u64) -> Vec<Completion> {
+            let done = self.sim.poll(now);
+            self.ready.set(!done.is_empty());
+            done
+        }
+    }
+    let (entered, signal) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let backend = Gated {
+        sim: Ready(Simulator::default()),
+        ready: Cell::new(false),
+        entered,
+        resume,
+    };
+    let pool = ReplicaSet::new(vec![backend], Limits::default(), Routing::RoundRobin).unwrap();
+    let monitor = Monitor {
+        attach: Some(|_: &Gated| Ok(())),
+        counters: |b| {
+            if b.ready.replace(false) {
+                b.entered.send(()).unwrap();
+                b.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Default::default()
+        },
+    };
+    let (broker, owner) = Broker::start_monitored(pool, Options::default(), monitor).unwrap();
+    let mut response = broker.submit(vec![17], 1, None).await.unwrap();
+    signal.recv_timeout(Duration::from_secs(3)).unwrap();
+    let pending = std::pin::pin!(response.recv())
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending();
+    release.send(()).unwrap();
+    assert!(
+        pending,
+        "client received terminal output before the counters"
+    );
+    let final_chunk = response.recv().await.unwrap();
+    assert!(final_chunk.end.is_some());
+    let stats = broker.stats();
+    assert_eq!(
+        (stats.completed, stats.streams, stats.replicas[0].leased),
+        (1, 0, 0)
+    );
+    owner.shutdown().unwrap();
+}
