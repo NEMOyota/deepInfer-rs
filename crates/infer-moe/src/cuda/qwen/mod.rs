@@ -141,7 +141,7 @@ impl<'r> Stage<'r> {
         }
         Ok(())
     }
-    fn forward(&mut self, m: usize, _start: usize, output: bool, slot: usize) -> Result<()> {
+    fn forward(&mut self, m: usize, _start: usize, output: bool, slot: usize) -> Result<bool> {
         #[cfg(feature = "snapshots")]
         if let Some((_, pos)) = &mut self.scratch.snapshot {
             *pos = _start;
@@ -150,10 +150,11 @@ impl<'r> Stage<'r> {
             && let Some(graph) = self.graphs.get(slot)
         {
             graph.launch().map_err(Error::wrap)?;
+            Ok(true)
         } else {
             self.submit(m, output, slot)?;
+            Ok(false)
         }
-        Ok(())
     }
 }
 impl Drop for Stage<'_> {
@@ -414,7 +415,17 @@ struct Chunk<'a> {
     slot: usize,
     output: bool,
 }
-fn enqueue(stages: &mut [Stage<'_>], links: &mut [link::Link], chunk: Chunk<'_>) -> Result<()> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Dispatch {
+    graph: u64,
+    eager: u64,
+}
+
+fn enqueue(
+    stages: &mut [Stage<'_>],
+    links: &mut [link::Link],
+    chunk: Chunk<'_>,
+) -> Result<Dispatch> {
     let Chunk {
         ids,
         features,
@@ -425,6 +436,7 @@ fn enqueue(stages: &mut [Stage<'_>], links: &mut [link::Link], chunk: Chunk<'_>)
         output,
     } = chunk;
     let m = ids.len();
+    let mut stats = Dispatch::default();
     for i in 0..stages.len() {
         let (prev, rest) = stages.split_at_mut(i);
         let stage = &mut rest[0];
@@ -447,9 +459,13 @@ fn enqueue(stages: &mut [Stage<'_>], links: &mut [link::Link], chunk: Chunk<'_>)
                 links[i - 1].copy(&src.scratch.hidden, &mut stage.scratch.hidden, m)?;
             }
         }
-        stage.forward(m, start, output, slot)?;
+        if stage.forward(m, start, output, slot)? {
+            stats.graph += 1;
+        } else {
+            stats.eager += 1;
+        }
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]

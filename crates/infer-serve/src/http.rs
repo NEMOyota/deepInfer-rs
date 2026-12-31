@@ -1,7 +1,7 @@
 use crate::{
     lane::{Broker, End, Error, Generation},
     stream::Events,
-    text::{Message, Prompt, Template, render},
+    text::{Codec, Detokenizer, Message, Prompt, Template},
 };
 use axum::{
     Json, Router,
@@ -21,9 +21,9 @@ use std::{
 use tokenizers::Tokenizer;
 use tokio::sync::Semaphore;
 
-pub struct Model {
+pub struct Model<T = Tokenizer> {
     pub id: String,
-    pub tokenizer: Tokenizer,
+    pub tokenizer: T,
     pub eos: Option<u32>,
     pub template: Template,
     pub context: usize,
@@ -31,7 +31,7 @@ pub struct Model {
 
 pub(crate) struct StateData {
     pub broker: Broker,
-    pub model: Model,
+    pub model: Model<Codec>,
     tokenizer_slots: Arc<Semaphore>,
 }
 type Shared = Arc<StateData>;
@@ -136,12 +136,7 @@ impl Reply {
             ids.extend(chunk.ids);
             let Some(end) = chunk.end else { continue };
             let reason = Self::finish(&end)?;
-            let text = self
-                .state
-                .model
-                .tokenizer
-                .decode(&ids, true)
-                .map_err(|_| ApiError::decode())?;
+            let text = Detokenizer::default().push(&self.state.model.tokenizer, &ids, true)?;
             let mut choice = json!({"index":0,"finish_reason":reason,"logprobs":null});
             if self.chat {
                 choice["message"] = json!({"role":"assistant","content":text});
@@ -150,6 +145,9 @@ impl Reply {
             }
             if self.want_ids {
                 choice["token_ids"] = json!(ids);
+                if let Some(stop) = end.stop_token_id {
+                    choice["stop_token_id"] = json!(stop);
+                }
             }
             let mut body = self.envelope(false, json!([choice]));
             body["usage"] = Self::usage(&end);
@@ -179,7 +177,9 @@ async fn submit(
         return Err(ApiError::bad("Invalid generation limit"));
     }
     let prompt = match (chat, req.prompt, req.messages) {
-        (true, None, Some(msg)) => Prompt::Text(render(msg, state.model.template)?),
+        (true, None, Some(msg)) => {
+            Prompt::Text(state.model.tokenizer.chat(msg, state.model.template)?)
+        }
         (false, Some(p), None) => p,
         _ => {
             return Err(ApiError::bad(
@@ -197,20 +197,13 @@ async fn submit(
                 .map_err(|_| Error::Full)?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                s.model
-                    .tokenizer
-                    .encode(text, false)
-                    .map(|e| e.get_ids().to_vec())
-                    .map_err(|_| ApiError::bad("Tokenization failed"))
+                s.model.tokenizer.encode(text, chat)
             })
             .await
             .map_err(|_| ApiError::aborted())??
         }
         Prompt::Ids(ids) => {
-            if ids
-                .iter()
-                .any(|&t| state.model.tokenizer.id_to_token(t).is_none())
-            {
+            if ids.iter().any(|&t| !state.model.tokenizer.contains(t)) {
                 return Err(ApiError::bad("Unknown token ID"));
             }
             ids
@@ -299,6 +292,41 @@ async fn metrics(State(state): State<Shared>) -> String {
 }
 
 pub fn router(broker: Broker, model: Model) -> Router {
+    let Model {
+        id,
+        tokenizer,
+        eos,
+        template,
+        context,
+    } = model;
+    build_router(
+        broker,
+        Model {
+            id,
+            tokenizer: Codec::Hf(Box::new(tokenizer)),
+            eos,
+            template,
+            context,
+        },
+    )
+}
+
+/// Use the checkpoint's fixed single-turn template and byte-level decoder.
+#[cfg(feature = "qwen4-text")]
+pub fn qwen4_router(broker: Broker, id: String, q: Arc<infer_moe::tokenizer::TextCodec>) -> Router {
+    build_router(
+        broker,
+        Model {
+            id,
+            eos: Some(q.eos()),
+            context: infer_moe::qwen4::MAX_CONTEXT,
+            tokenizer: Codec::Qwen4(q),
+            template: Template::CompletionOnly,
+        },
+    )
+}
+
+fn build_router(broker: Broker, model: Model<Codec>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))

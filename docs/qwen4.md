@@ -141,3 +141,51 @@ printf '%s\n' '"What is a pipeline bubble?"' |
   cargo run --release --locked -p infer-moe --features cuda,text --example qwen4_chat -- \
   4 128 --setup-rows 77 "$WEIGHTS"/*.gguf
 ```
+
+## 四卡流式服务
+
+四卡可以把一份权重分到四张卡上，也可以启动两个双卡副本。每个副本由独立子进程持有，四卡示例将两份 40 层权重分别放在设备 0、1 和 2、3 上。两个进程并行加载，各读同一组只读文件。第一张卡分 22 层，给做词表投影的第二张卡留出计算时间。该配置在本机每卡最高观察到约 17.3 GiB 显存占用。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+cfg=$(mktemp)
+python3 - "$WEIGHTS" > "$cfg" <<'PY'
+from pathlib import Path
+import json, sys
+shards = sorted(str(p.resolve()) for p in Path(sys.argv[1]).glob("*.gguf"))
+assert len(shards) == 2
+print(json.dumps(dict(model="q4", shards=shards, devices=[0,1,2,3], layers=[22,18],
+                      slots_per_replica=4, chunk=256, admission_chunk=128,
+                      setup_rows=75, graphs=True, port=8080)))
+PY
+cargo run --release --locked -p infer-serve --features qwen4 --bin infer-serve-qwen4 -- "$cfg"
+```
+
+服务仅监听 IPv4 回环地址。在另一个终端可以查看容量并发起一次流式请求。
+
+```bash
+curl -fsS http://127.0.0.1:8080/metrics
+curl -fsSN -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"model":"q4","messages":[{"role":"user","content":"计算 391 - 142。"}],"temperature":0,"max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"return_token_ids":true}'
+```
+
+- 支持单条 user 消息，模板固定关闭推理。也可向 `/v1/completions` 传字符串或一维 token ID 数组。只支持贪心生成，输入加输出上限为 2,048。图像占位符和越界 ID 在进入队列前拒绝。
+- 开启 `return_token_ids` 后，`token_ids` 只含可见序列，结束时的控制符另放在 `stop_token_id`。对话遇到非文本控制符就停止，usage 包含这一步。设 `ignore_eos=true` 可做定长测试，此时控制 ID 会留在原始序列里。流式解码会保留未完成的 UTF-8 字节。
+- `devices` 按 `layers` 长度分组，设备号相对于可见卡列表。四级流水线可用 `layers=[11,11,11,7]`、`slots_per_replica=8`、`setup_rows=77`，只加载一份模型。把 `graphs` 设成 false 可关闭回放。省略 `setup_rows` 会关闭自适应分块。
+- 每个槽位独占一份递归状态、KV 和上下文页。仅复用 KV 无法恢复完整状态，所以关闭跨请求前缀缓存。每个槽最多一条在途命令。引擎每次给这个请求最多 `admission_chunk` 个输入位置，流水线在其内部再按 `chunk` 分块。槽之间可交错通过各级，单个请求的提交顺序不变。
+- 调度器把工作路由到负载最低的健康槽，平手时交替使用不同副本。客户端断开后先收回在途回执，再释放槽。子进程通过私有 socket 返回请求号、槽号、页代次和任务号，任一不符都停掉该副本。仅在操作系统确认子进程退出后才可退回未决页。其余副本继续服务，失效请求不会在别的副本上重放。
+- `watchdog_seconds` 默认 30 秒，按每个在途任务计时。请求超时 `request_timeout_seconds` 默认 120 秒。监控标签 `replica` 在这个服务里表示逻辑槽位，取模物理副本数可得到子进程序号。整个进程退出时可用 SIGTERM 排空。服务不会自动重建已退出的子进程。
+
+## 流式性能复验
+
+以下脚本从 HTTP 客户端测量单并发、双并发、四并发、八并发、长输入和混合长度。每个客户端完成上一个请求后再提交下一个。使用固定输入、自由贪心续写和固定输出长度。每个工况预先定义请求数，轮次交替反向遍历工况。预热单独保存。
+
+```bash
+out=$(mktemp -d)
+python3 benchmarks/qwen4/full.py --prepare "$out/inputs"
+python3 benchmarks/qwen4/streaming.py "$out/http" "$out/inputs/forced2040.ids" --rounds 2
+cargo test --locked -p infer-serve --features qwen4-text
+python3 -m unittest discover -s benchmarks/qwen4
+```
+
+`windows.jsonl` 保存逐请求的输出 ID、首尾时间戳、每个 SSE 事件的到达偏移和 token 数。吞吐按最早请求到最后一个响应结束的时长计算，TTFT 取首个包含 ID 的事件，TPOT 按首末 ID 事件的时间差除以输出间隔数。ITL 只统计所有 ID 分开到达的请求，`itl_reqs` 记录覆盖数。时延单位为毫秒，原始事件偏移为纳秒。图捕获数与图回放数按各级实际执行累计。

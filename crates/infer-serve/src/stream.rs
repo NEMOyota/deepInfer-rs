@@ -56,6 +56,9 @@ impl Events {
         self.first = false;
         if self.reply.want_ids {
             choice["token_ids"] = json!(chunk.ids);
+            if let Some(stop) = chunk.end.as_ref().and_then(|end| end.stop_token_id) {
+                choice["stop_token_id"] = json!(stop);
+            }
         }
         let mut body = self.reply.envelope(true, json!([choice]));
         if let Some(end) = chunk.end {

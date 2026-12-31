@@ -108,6 +108,12 @@ pub trait Backend {
         true
     }
 
+    /// Models with several terminal IDs can recognize aliases without
+    /// rewriting the sampled token or affecting requests that ignore EOS.
+    fn is_eos(&self, expected: Token, sampled: Token) -> bool {
+        expected == sampled
+    }
+
     fn capabilities(&self) -> Capabilities;
     fn submit(&mut self, plan: &BatchPlan, now: Tick) -> SubmitOutcome;
     fn poll(&mut self, now: Tick) -> Vec<Completion>;
@@ -143,3 +149,6 @@ pub trait TraceSource {
     type Entry;
     fn drain_trace(&mut self) -> impl Iterator<Item = Self::Entry>;
 }
+
+#[cfg(test)]
+mod eos_tests;

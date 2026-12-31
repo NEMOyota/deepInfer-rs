@@ -10,8 +10,16 @@ pub struct Ticket {
     engine: u64,
     slot: usize,
     generation: u64,
+    dispatched: Dispatch,
 }
 impl Ticket {
+    /// Counts physical stage forwards issued for this submission.
+    pub fn graph_launches(&self) -> u64 {
+        self.dispatched.graph
+    }
+    pub fn eager_forwards(&self) -> u64 {
+        self.dispatched.eager
+    }
     pub fn slot(&self) -> usize {
         self.slot
     }
@@ -206,7 +214,16 @@ impl<'r> Pipeline<'r> {
     /// Append prefill or one decode token. Call wait or cancel exactly
     /// once before submitting more input to this slot.
     pub fn submit(&mut self, slot: usize, ids: &[u32]) -> Result<Ticket> {
+        self.submit_chunked(slot, ids, self.max_chunk)
+    }
+
+    /// Limit only this submission's chunk width. The allocated buffers,
+    /// slot offsets and graph inventory do not change.
+    pub fn submit_chunked(&mut self, slot: usize, ids: &[u32], limit: usize) -> Result<Ticket> {
         let prefix = self.idle(slot)?;
+        if !(1..=self.max_chunk).contains(&limit) {
+            candle_core::bail!("invalid chunk limit")
+        }
         if ids.is_empty() || ids.len() > MAX_CONTEXT - prefix.cursor {
             candle_core::bail!("invalid pipeline input")
         }
@@ -214,8 +231,8 @@ impl<'r> Pipeline<'r> {
         let mut history = prefix.history;
         let features = lane.input.prepare(ids)?;
         for (part, bytes) in ids
-            .chunks(self.max_chunk)
-            .zip(features.chunks_mut(INPUT_BYTES * self.max_chunk))
+            .chunks(limit)
+            .zip(features.chunks_mut(INPUT_BYTES * limit))
         {
             history = self.layout.lookup(history, part, bytes)?;
         }
@@ -223,15 +240,16 @@ impl<'r> Pipeline<'r> {
             .generation
             .checked_add(1)
             .ok_or_else(|| Error::Msg("ticket space exhausted".into()))?;
-        let ticket = Ticket {
+        let mut ticket = Ticket {
             engine: self.engine,
             slot,
             generation: self.generation,
+            dispatched: Dispatch::default(),
         };
         self.poisoned = true;
-        for (i, part) in ids.chunks(self.max_chunk).enumerate() {
-            let offset = i * self.max_chunk;
-            enqueue(
+        for (i, part) in ids.chunks(limit).enumerate() {
+            let offset = i * limit;
+            let count = enqueue(
                 &mut self.stages,
                 &mut self.links,
                 Chunk {
@@ -244,6 +262,8 @@ impl<'r> Pipeline<'r> {
                     output: offset + part.len() == ids.len(),
                 },
             )?;
+            ticket.dispatched.graph += count.graph;
+            ticket.dispatched.eager += count.eager;
         }
         lane.record(&self.stages)?;
         lane.pending = Some((

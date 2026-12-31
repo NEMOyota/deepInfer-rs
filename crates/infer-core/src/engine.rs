@@ -36,6 +36,17 @@ pub struct Sequence {
     /// Admission opportunities spent waiting for an identical unpublished page.
     pub prefix_waits: usize,
 }
+impl Sequence {
+    /// The sampled terminator is counted in usage but excluded from text.
+    pub fn stop_token(&self) -> Option<Token> {
+        if self.state == RequestState::Terminal(FinishReason::Eos) {
+            self.pending
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub pages: usize,
@@ -337,7 +348,7 @@ impl<B: Backend> Engine<B> {
             if let Some(t) = tokens[&id] {
                 s.pending = Some(t);
                 s.progress.generated += 1;
-                if Some(t) == s.request.eos {
+                if s.request.eos.is_some_and(|e| self.backend.is_eos(e, t)) {
                     self.finish(id, FinishReason::Eos, now);
                     continue;
                 }

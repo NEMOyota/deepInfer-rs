@@ -82,6 +82,7 @@ pub struct TextCodec {
     eot: u32,
     think: u32,
     close: u32,
+    image: u32,
 }
 impl TextCodec {
     pub fn from_gguf(db: &Checkpoint) -> Result<Self> {
@@ -142,7 +143,15 @@ impl TextCodec {
         if end as usize != db.number("tokenizer.ggml.eos_token_id")? {
             return Err(bad("unexpected chat stop ID"));
         }
+        let image = db.number("qwen4exp.ple.image_token_id")?;
+        if image >= tok.len()
+            || pieces.get(image as u32).is_some()
+            || tok.len() != db.weight("token_embd.weight")?.dims()[0]
+        {
+            return Err(bad("incompatible image ID or vocabulary"));
+        }
         Ok(Self {
+            image: image as u32,
             t: build(vocab, merges)?,
             pieces,
             start: special("<|im_start|>")?,
@@ -151,6 +160,16 @@ impl TextCodec {
             think: special("<think>")?,
             close: special("</think>")?,
         })
+    }
+    /// This decoder has no vision input for the image placeholder.
+    pub fn accepts_input(&self, id: u32) -> bool {
+        (id as usize) < self.vocabulary() && id != self.image
+    }
+    pub fn eos(&self) -> u32 {
+        self.end
+    }
+    pub fn vocabulary(&self) -> usize {
+        self.pieces.end.len()
     }
     pub fn is_stop(&self, id: u32) -> bool {
         id == self.end || id == self.eot
@@ -194,6 +213,53 @@ impl TextCodec {
     }
 }
 
+/// Stateful output decoder. Preserve incomplete UTF-8 between HTTP chunks.
+/// Reserved token IDs remain visible to callers requesting raw tokens.
+#[derive(Default)]
+pub struct OutputDecoder {
+    tail: Vec<u8>,
+}
+impl OutputDecoder {
+    pub fn push(&mut self, codec: &TextCodec, ids: &[u32], finished: bool) -> Result<String> {
+        if ids.iter().any(|&id| id as usize >= codec.vocabulary()) {
+            return Err(bad("unknown output ID"));
+        }
+        for &id in ids {
+            if let Some(bytes) = codec.pieces.get(id) {
+                self.tail.extend_from_slice(bytes);
+            }
+        }
+        let mut out = String::new();
+        let mut offset = 0;
+        while offset < self.tail.len() {
+            match std::str::from_utf8(&self.tail[offset..]) {
+                Ok(s) => {
+                    out.push_str(s);
+                    offset = self.tail.len();
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    out.push_str(
+                        std::str::from_utf8(&self.tail[offset..offset + valid]).map_err(bad)?,
+                    );
+                    offset += valid;
+                    if let Some(n) = err.error_len() {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        offset += n;
+                    } else if finished {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        offset = self.tail.len();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.tail.drain(..offset);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,7 +274,7 @@ mod tests {
             pieces.push(Some(&s))?;
             vocab.insert(s, i as u32);
         }
-        for _ in 0..5 {
+        for _ in 0..6 {
             pieces.push(None)?;
         }
         Ok(TextCodec {
@@ -219,8 +285,42 @@ mod tests {
             eot: 258,
             think: 259,
             close: 260,
+            image: 261,
         })
     }
+    #[test]
+    fn output_preserves_split_unicode_and_reports_truncation_once() -> Result<()> {
+        let q = byte_codec()?;
+        assert!(q.accepts_input(q.eos()));
+        assert!(!q.accepts_input(261));
+        assert!(!q.accepts_input(262));
+        let mut ids = q.encode("₿abc🔬你�👨‍🔬𓀀")?;
+        ids.push(q.eos());
+        let bytes = q.encode("🔬")?;
+        ids.extend([bytes[2], bytes[3], bytes[0], bytes[1]]);
+        let text = ids
+            .iter()
+            .copied()
+            .filter(|&id| q.is_text(id))
+            .collect::<Vec<_>>();
+        for width in 1..=ids.len() {
+            let mut d = OutputDecoder::default();
+            let mut out = String::new();
+            for part in ids.chunks(width) {
+                out.push_str(&d.push(&q, part, false)?);
+                assert!(d.tail.len() < 4)
+            }
+            out.push_str(&d.push(&q, &[], true)?);
+            assert_eq!(out, q.decode(&text)?);
+            assert_eq!(d.push(&q, &[], true)?, "");
+        }
+        let mut d = OutputDecoder::default();
+        assert!(d.push(&q, &[bytes[0], u32::MAX], false).is_err());
+        assert!(d.tail.is_empty());
+        assert_eq!(d.push(&q, &bytes, true)?, "🔬");
+        Ok(())
+    }
+
     #[test]
     fn byte_boundary_and_literal_controls() -> Result<()> {
         let codec = byte_codec()?;

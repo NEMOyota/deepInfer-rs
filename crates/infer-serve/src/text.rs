@@ -1,7 +1,16 @@
 //! Qwen text-only prompts. No template execution, network access, or remote code.
 use crate::http::ApiError;
+#[cfg(feature = "qwen4-text")]
+use infer_moe::tokenizer::{OutputDecoder, TextCodec};
 use serde::Deserialize;
+#[cfg(feature = "qwen4-text")]
+use std::sync::Arc;
 use tokenizers::Tokenizer;
+pub(crate) enum Codec {
+    Hf(Box<Tokenizer>),
+    #[cfg(feature = "qwen4-text")]
+    Qwen4(Arc<TextCodec>),
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -63,10 +72,53 @@ pub(crate) fn render(messages: Vec<Message>, template: Template) -> Result<Strin
     Ok(out)
 }
 
+impl Codec {
+    pub(crate) fn chat(
+        &self,
+        messages: Vec<Message>,
+        template: Template,
+    ) -> Result<String, ApiError> {
+        match self {
+            Self::Hf(_) => render(messages, template),
+            #[cfg(feature = "qwen4-text")]
+            Self::Qwen4(_) => {
+                if messages.len() != 1 || messages[0].role != "user" {
+                    return Err(ApiError::bad("Expected a single user message"));
+                }
+                Ok(messages.into_iter().next().unwrap().content)
+            }
+        }
+    }
+    pub(crate) fn encode(&self, text: String, _chat: bool) -> Result<Vec<u32>, ApiError> {
+        match self {
+            Self::Hf(t) => t
+                .encode(text, false)
+                .map(|e| e.get_ids().to_vec())
+                .map_err(|_| ApiError::bad("Tokenization failed")),
+            #[cfg(feature = "qwen4-text")]
+            Self::Qwen4(q) => if _chat {
+                q.user_turn(&text)
+            } else {
+                q.encode(&text)
+            }
+            .map_err(|_| ApiError::bad("Tokenization failed")),
+        }
+    }
+    pub(crate) fn contains(&self, id: u32) -> bool {
+        match self {
+            Self::Hf(t) => t.id_to_token(id).is_some(),
+            #[cfg(feature = "qwen4-text")]
+            Self::Qwen4(q) => q.accepts_input(id),
+        }
+    }
+}
+
 /// Keep the decoder's unresolved byte tail across engine polls. Hugging Face
 /// may not emit text until several IDs complete one UTF-8 code point.
 #[derive(Default)]
 pub(crate) struct Detokenizer {
+    #[cfg(feature = "qwen4-text")]
+    bytes: OutputDecoder,
     ids: Vec<u32>,
     tail: Vec<u32>,
     prefix: String,
@@ -74,12 +126,17 @@ pub(crate) struct Detokenizer {
     emitted: String,
 }
 impl Detokenizer {
-    pub fn push(
-        &mut self,
-        tok: &Tokenizer,
-        ids: &[u32],
-        finished: bool,
-    ) -> Result<String, ApiError> {
+    pub fn push(&mut self, tok: &Codec, ids: &[u32], finished: bool) -> Result<String, ApiError> {
+        let tok = match tok {
+            Codec::Hf(t) => t.as_ref(),
+            #[cfg(feature = "qwen4-text")]
+            Codec::Qwen4(q) => {
+                return self
+                    .bytes
+                    .push(q, ids, finished)
+                    .map_err(|_| ApiError::decode());
+            }
+        };
         self.ids.extend_from_slice(ids);
         if finished {
             let all = tok

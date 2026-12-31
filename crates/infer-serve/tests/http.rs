@@ -116,6 +116,7 @@ async fn utf8_stream_matches_nonstream_with_stop_and_cached_usage() {
     let first: Value = serde_json::from_str(&body(response).await).unwrap();
     let first = &first["choices"][0];
     assert_eq!(first["finish_reason"], "stop");
+    assert_eq!(first["stop_token_id"], 7);
     assert_eq!(first["text"], "你\nA!");
     r["stream"] = json!(true);
     r["stream_options"] = json!({"include_usage":true});
@@ -139,6 +140,7 @@ async fn utf8_stream_matches_nonstream_with_stop_and_cached_usage() {
     assert_eq!(first["text"], text);
     assert_eq!(first["token_ids"], json!(tokens));
     let last = parts.last().unwrap();
+    assert_eq!(parts[parts.len() - 2]["choices"][0]["stop_token_id"], 7);
     assert_eq!(last["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
     assert_eq!(last["usage"]["completion_tokens"], 7);
     assert_eq!(

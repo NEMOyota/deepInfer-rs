@@ -41,6 +41,7 @@ impl Default for Options {
 
 #[derive(Debug)]
 pub struct End {
+    pub stop_token_id: Option<Token>,
     pub reason: FinishReason,
     pub input: usize,
     pub reused: usize,
@@ -461,6 +462,7 @@ impl<B: Backend> Owner<B> {
                 let Some(s) = pool.take_terminal(id) else {
                     return true;
                 };
+                let stop_token_id = s.stop_token();
                 let RequestState::Terminal(reason) = s.state else {
                     unreachable!()
                 };
@@ -478,6 +480,7 @@ impl<B: Backend> Owner<B> {
                     let _ = c.tx.try_send(Chunk {
                         ids: s.output.into(),
                         end: Some(End {
+                            stop_token_id,
                             reason,
                             input: s.request.prompt.len(),
                             reused: s.progress.reused,

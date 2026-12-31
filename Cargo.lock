@@ -956,6 +956,7 @@ dependencies = [
  "futures-core",
  "infer-candle",
  "infer-core",
+ "infer-moe",
  "infer-testkit",
  "serde",
  "serde_json",

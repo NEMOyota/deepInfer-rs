@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+qwen4-text = ["dep:infer-moe","infer-moe/text"]
+qwen4 = ["qwen4-text","infer-moe/cuda"]
 parallel = ["infer-candle/parallel"]
 
 [dependencies]
+infer-moe = {path="../infer-moe", optional=true}
 infer-core = { path = "../infer-core" }
 infer-candle = { path = "../infer-candle" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
@@ -24,3 +27,8 @@ tower = { version = "0.5", features = ["util"] }
 name = "infer-serve"
 path = "src/main.rs"
 required-features = ["parallel"]
+
+[[bin]]
+name = "infer-serve-qwen4"
+path = "src/qwen4_main.rs"
+required-features = ["qwen4"]
