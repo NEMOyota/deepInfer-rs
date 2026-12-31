@@ -8,7 +8,7 @@ use infer_moe::{
         Rank,
         qwen::{ReductionOrder, Session},
     },
-    qwen4::{MAX_CHUNK, MAX_CONTEXT},
+    qwen4::{ChunkCost, LayerSplit, MAX_CHUNK, MAX_CONTEXT},
 };
 use serde_json::json;
 use std::{collections::HashMap, env, fs, time::Instant};
@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     {
         candle_core::bail!("bad input")
     }
+    let split = LayerSplit::even(count)?;
     let db = Checkpoint::open(&args[4..])?;
     let part = db.shape()?.partition(1, 1, 0)?;
     let ranks = (0..count)
@@ -56,7 +57,15 @@ fn main() -> Result<()> {
         let &[length, chunk, action] = fields.as_slice() else {
             candle_core::bail!("invalid replay row {i}")
         };
-        let (n, limit) = (parse(length)?, parse(chunk)?);
+        let n = parse(length)?;
+        let auto = chunk.strip_prefix("auto/").map(parse).transpose()?;
+        let limit = match auto {
+            Some(rows) if mode != "sync" => {
+                ChunkCost::from_rows(rows)?.width(n, MAX_CHUNK, &split)?
+            }
+            Some(_) => candle_core::bail!("adaptive widths require a pipeline"),
+            None => parse(chunk)?,
+        };
         if n == 0 || n > ids.len() || n >= MAX_CONTEXT {
             candle_core::bail!("invalid prompt length")
         }
@@ -104,7 +113,7 @@ fn main() -> Result<()> {
         }
         println!(
             "{}",
-            json!({"row":i,"mode":mode,"gpus":count,"length":n,"chunk":limit,"action":action,"ms":ms,"token":token,"logit":score})
+            json!({"row":i,"mode":mode,"gpus":count,"length":n,"chunk":limit,"setup_rows":auto,"action":action,"ms":ms,"token":token,"logit":score})
         );
     }
     Ok(())

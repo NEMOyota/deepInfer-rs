@@ -10,7 +10,9 @@ use candle_core::{
 };
 
 mod split;
+mod tiles;
 pub use split::LayerSplit;
+pub use tiles::ChunkCost;
 
 const HEADS: usize = 16;
 const HSIZE: usize = 128;

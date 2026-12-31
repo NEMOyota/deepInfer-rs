@@ -124,3 +124,20 @@ python3 benchmarks/qwen4/lanes.py "$out/"*,*.jsonl
 ```
 
 逐位检查也可以加 `--layers`，例如 `qwen4_isolation "$out/inputs/forced2040.ids" 4 graph --layers 11,11,11,7 "$WEIGHTS"/*.gguf`。参考侧始终采用均分布局并关闭图。上述两种非均匀划分面向 20 GiB 的 RTX 3080，不会自动替用户选择。层数调整会改变各卡权重和状态占用，特别要关注新增层所在卡的显存。
+
+## 按提示词长度选择分块
+
+单请求的 Prefill 会先填满流水线，再逐级排空。块太大时最后一级启动晚，块太小时每一级都在重复支付启动开销。可以先测两个能整块执行的输入长度，按 `t(n) = slope × (n + fixed_rows)` 估算启动一次相当于计算多少行。`ChunkCost::fit` 接受两组长度和耗时。测试时固定这一参数，推理期间无需采样耗时。
+
+`ChunkCost::width` 枚举分块上限内 16 的倍数以及不分块或按上限分块的方案。用最重一级的层数乘以分块数和固定开销，再加上其他各级处理首块的估计成本，取最小值。只改变切分位置，尾块按实际行数计算。公式以层数近似各级耗时，适用于没有其他请求填补空档的场景。共享流水线有排队请求时仍建议单独评测。
+
+本机用 64 和 512 token 标定，双卡用 75，四卡用 77。以下两种命令分别检查分块后 logits 和单轮生成。两条路径都使用固定归约顺序。
+
+```bash
+printf '511 512 check\n511 auto/77 check\n' > "$out/check"
+cargo run --release --locked -p infer-moe --features cuda --example qwen4_chunks -- \
+  4 staged "$out/inputs/forced2040.ids" "$out/check" "$WEIGHTS"/*.gguf
+printf '%s\n' '"What is a pipeline bubble?"' |
+  cargo run --release --locked -p infer-moe --features cuda,text --example qwen4_chat -- \
+  4 128 --setup-rows 77 "$WEIGHTS"/*.gguf
+```

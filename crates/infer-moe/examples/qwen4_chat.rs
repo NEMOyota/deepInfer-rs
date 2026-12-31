@@ -7,7 +7,7 @@ use infer_moe::{
         Rank,
         qwen::{ReductionOrder, Session},
     },
-    qwen4::{MAX_CHUNK, MAX_CONTEXT},
+    qwen4::{ChunkCost, LayerSplit, MAX_CHUNK, MAX_CONTEXT},
     tokenizer::TextCodec,
 };
 use serde_json::json;
@@ -20,14 +20,26 @@ use std::{
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 3 {
-        candle_core::bail!("qwen4_chat GPUS MAX_NEW_TOKENS GGUF...")
+        candle_core::bail!("qwen4_chat GPUS MAX_NEW_TOKENS [--setup-rows N] GGUF...")
     }
     let count = args[0].parse::<usize>().map_err(Error::wrap)?;
     let limit = args[1].parse::<usize>().map_err(Error::wrap)?;
     if !(1..=4).contains(&count) || !(1..=MAX_CONTEXT).contains(&limit) {
         candle_core::bail!("invalid GPU count or output limit")
     }
-    let db = Checkpoint::open(&args[2..])?;
+    let split = LayerSplit::even(count)?;
+    let (policy, idx) = if args[2] == "--setup-rows" {
+        if args.len() < 5 {
+            candle_core::bail!("missing setup cost or weights")
+        }
+        (
+            Some(ChunkCost::from_rows(args[3].parse().map_err(Error::wrap)?)?),
+            4,
+        )
+    } else {
+        (None, 2)
+    };
+    let db = Checkpoint::open(&args[idx..])?;
     let codec = TextCodec::from_gguf(&db)?;
     let part = db.shape()?.partition(1, 1, 0)?;
     let ranks = (0..count)
@@ -57,6 +69,13 @@ fn main() -> Result<()> {
         let mut reason = "length";
         let mut stop = -1;
         let clock = Instant::now();
+        let width = if let Some(cost) = policy {
+            let size = cost.width(prompt.len(), MAX_CHUNK, &split)?;
+            model.set_chunk_limit(size)?;
+            size
+        } else {
+            MAX_CHUNK
+        };
         let mut first_ms = 0.;
         for i in 0..limit {
             let input = if i == 0 { &prompt[..] } else { &ids[i - 1..] };
@@ -79,7 +98,7 @@ fn main() -> Result<()> {
         writeln!(
             out,
             "{}",
-            json!({"row":row,"prompt_tokens":prompt.len(),"ids":ids,
+            json!({"row":row,"prompt_tokens":prompt.len(),"chunk":width,"ids":ids,
             "reason":reason,"stop":stop,"text":codec.decode(&ids)?,
             "first_ms":first_ms,"model_ms":model_ms})
         )?;
